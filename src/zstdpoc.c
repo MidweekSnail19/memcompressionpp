@@ -267,6 +267,23 @@ static volatile LONG64 g_d_calls, g_d_bytes, g_d_err, g_d_slot_miss, g_d_last_ze
 static ULONG64 src8(const UCHAR *p, ULONG n) { ULONG64 v = 0; int i; for (i = 0; i < 8 && i < (int)n; i++) v |= ((ULONG64)p[i]) << (8 * i); return v; }
 static int zstd_magic(const UCHAR *p, ULONG n) { return p && n >= 4 && p[0] == 0x28 && p[1] == 0xB5 && p[2] == 0x2F && p[3] == 0xFD; }
 
+/* Pre-touch every page backing [src, src+srcSize) BEFORE d_acquire() while IRQL <= APC_LEVEL
+ * (PASSIVE_LEVEL or APC_LEVEL can take ordinary page faults).  src is a store page view in the
+ * MemCompression process and pages can sit non-resident on the transition list; faulting them
+ * in before acquiring a DCtx slot avoids holding a slot while descheduled on page-in.
+ * Read-only volatile accesses (never optimized away, never writes src), no allocation, no IRQL
+ * change.  Tail byte covers the last page when src is not page-aligned. */
+static void zp_pretouch_src(const UCHAR *src, ULONG srcSize)
+{
+    if (KeGetCurrentIrql() <= APC_LEVEL && src && srcSize > 0 && srcSize <= 0x10000) {
+        volatile UCHAR sink = 0;
+        ULONG off;
+        for (off = 0; off < srcSize; off += 0x1000) sink ^= *(volatile const UCHAR *)(src + off);
+        sink ^= src[srcSize - 1];
+        (void)sink;
+    }
+}
+
 /* LZ4_compress_fast_extState_fastReset(state, src, dst, srcSize, dstCapacity, acceleration) -> compressed size or 0.
  * Disassembly of the caller (SmStoreCompressBuffer, 0x4ea8f0) + the kernel LZ4 fastReset (0x602af0):
  * the source is always one 4 KB page (srcSize 0x1000 is fixed inside the kernel's LZ4 function) and
@@ -354,7 +371,8 @@ static LONG ZcDecompress0(const UCHAR *src, ULONG srcSize, UCHAR *dst, ULONG dst
         size_t r; int idx;
         InterlockedIncrement64(&g_d_calls);
         /* Keep the caller's IRQL: src is a user-mapped store page in MemCompression's address
-         * space and may span a non-resident (transition) page. */
+         * space and may span a non-resident (transition) page.  Fault in src pages first. */
+        zp_pretouch_src(src, srcSize);
         idx = d_acquire();
         if (idx < 0) {
             InterlockedIncrement64(&g_d_err);
@@ -389,6 +407,7 @@ static LONG ZcDecompressP(const UCHAR *src, ULONG srcSize, UCHAR *dst, ULONG dst
     if (zstd_magic(src, srcSize)) {
         size_t r; int idx;
         InterlockedIncrement64(&g_d_calls);
+        zp_pretouch_src(src, srcSize);
         idx = d_acquire();
         if (idx < 0) {
             InterlockedIncrement64(&g_d_err);
