@@ -155,10 +155,62 @@ static void *zc_alloc(void *opaque, size_t size) { UNREFERENCED_PARAMETER(opaque
 static void zc_free(void *opaque, void *p) { UNREFERENCED_PARAMETER(opaque); if (p) ExFreePoolWithTag(p, ZP_TAG); }
 static ZSTD_customMem g_cmem = { zc_alloc, zc_free, NULL };
 
-void *memcpy(void *dst, const void *src, size_t n) { unsigned char *d = (unsigned char *)dst; const unsigned char *s = (const unsigned char *)src; while (n--) *d++ = *s++; return dst; }
-void *memset(void *dst, int c, size_t n) { unsigned char *d = (unsigned char *)dst; while (n--) *d++ = (unsigned char)c; return dst; }
-void *memmove(void *dst, const void *src, size_t n) { unsigned char *d = (unsigned char *)dst; const unsigned char *s = (const unsigned char *)src; if (d < s) { while (n--) *d++ = *s++; } else { d += n; s += n; while (n--) *--d = *--s; } return dst; }
-int memcmp(const void *a, const void *b, size_t n) { const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b; while (n--) { if (*x != *y) return (int)*x - (int)*y; x++; y++; } return 0; }
+/* ---------- freestanding memory helpers (8-byte blocks / rep movsb, no libc) ---------- */
+void *memcpy(void *dst, const void *src, size_t n)
+{
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    if (n >= 64) {
+        void *ret = dst;
+        __asm__ volatile ("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
+        return ret;
+    }
+    while (n >= 8) { *(unsigned long long *)d = *(const unsigned long long *)s; d += 8; s += 8; n -= 8; }
+    if (n >= 4) { *(unsigned int *)d = *(const unsigned int *)s; d += 4; s += 4; n -= 4; }
+    if (n >= 2) { *(unsigned short *)d = *(const unsigned short *)s; d += 2; s += 2; n -= 2; }
+    if (n) *d = *s;
+    return dst;
+}
+void *memset(void *dst, int c, size_t n)
+{
+    unsigned char *d = (unsigned char *)dst;
+    unsigned char v = (unsigned char)c;
+    unsigned long long q;
+    if (n >= 64) {
+        void *ret = dst;
+        __asm__ volatile ("rep stosb" : "+D"(d), "+c"(n) : "a"(v) : "memory");
+        return ret;
+    }
+    q = 0x0101010101010101ULL * (unsigned long long)v;
+    while (n >= 8) { *(unsigned long long *)d = q; d += 8; n -= 8; }
+    if (n >= 4) { *(unsigned int *)d = (unsigned int)q; d += 4; n -= 4; }
+    if (n >= 2) { *(unsigned short *)d = (unsigned short)q; d += 2; n -= 2; }
+    if (n) *d = v;
+    return dst;
+}
+void *memmove(void *dst, const void *src, size_t n)
+{
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    if (d == s || n == 0) return dst;
+    if (d < s || d >= s + n) return memcpy(dst, src, n);   /* no overlap (or src after dst) */
+    /* overlapping with d > s: copy backwards */
+    d += n; s += n;
+    while (n >= 8) { d -= 8; s -= 8; *(unsigned long long *)d = *(const unsigned long long *)s; n -= 8; }
+    while (n--) *--d = *--s;
+    return dst;
+}
+int memcmp(const void *a, const void *b, size_t n)
+{
+    const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
+    while (n >= 8) {
+        unsigned long long u = *(const unsigned long long *)x, v = *(const unsigned long long *)y;
+        if (u != v) break;
+        x += 8; y += 8; n -= 8;
+    }
+    while (n--) { if (*x != *y) return (int)*x - (int)*y; x++; y++; }
+    return 0;
+}
 void *malloc(size_t n) { return ExAllocatePoolWithTag(NonPagedPool, n, ZP_TAG); }
 void free(void *p) { if (p) ExFreePoolWithTag(p, ZP_TAG); }
 void *calloc(size_t a, size_t b) { size_t n = a * b; void *p = ExAllocatePoolWithTag(NonPagedPool, n, ZP_TAG); if (p) memset(p, 0, n); return p; }
