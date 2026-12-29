@@ -4,7 +4,7 @@
 # while compressed-store pages still reference the zstd code would bugcheck (0x12B).  Therefore
 # 'sc stop zstdpoc' does NOT unload the running driver; the kernel stays patched until the next
 # reboot.  This script removes the service, files and all parameters/status values (both new
-# names and legacy names StoreCapMB/VspfCapPages/LZ4Only); reboot afterwards to restore an
+# names and legacy names StoreCapMB/VspfCapPages/LZ4Only and KeepInRam); reboot afterwards to restore an
 # unpatched kernel.
 param()
 $ErrorActionPreference = 'Continue'
@@ -22,7 +22,7 @@ $delRc = $LASTEXITCODE
 # Remove registry parameters and status values explicitly even if the service key is pending deletion.
 $par = "$svc\Parameters"
 if (Test-Path $par) {
-  foreach ($n in @('StoreCapMB', 'VspfCapPages', 'LZ4Only', 'MaxStoreSizeMB', 'MaxStorePagefilePages', 'UseOriginalLz4')) {
+  foreach ($n in @('StoreCapMB', 'VspfCapPages', 'LZ4Only', 'MaxStoreSizeMB', 'MaxStorePagefilePages', 'UseOriginalLz4', 'KeepInRam')) {
     Remove-ItemProperty -Path $par -Name $n -Force -ErrorAction SilentlyContinue
   }
   Remove-Item $par -Recurse -Force -ErrorAction SilentlyContinue

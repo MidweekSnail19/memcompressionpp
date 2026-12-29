@@ -24,7 +24,7 @@ the data-structure offsets and global pointers listed in the last row.
 | 1 | Store Manager format-0 codec call sites (6): `LZ4_compress_fast_extState_fastReset`, `RtlLz4CompressDictPrefix`, `RtlLz4Decompress`, `RtlLz4DecompressDictPrefix`, `RtlLz4HCCompress`, `RtlLz4HCCompressDictPrefix` | all routed to zstd 1.6.0 level 1 wrappers `zstd_compress`, `zstd_compress_dict`, `zstd_page_decompress`, `zstd_page_decompress_dict`, `zstd_compress_hc`, `zstd_compress_hc_dict` (respectively). Both HC branches are intercepted; `SmGlobals+0x5DC` is left unchanged, so the kernel still selects HC but requests go through zstd. Hooks are installed **decompression first** (`zstd_page_decompress`, `zstd_page_decompress_dict`), and the four compression hooks **only if both decompression hooks succeeded**. Pages already in Store are read via magic-based dispatch: zstd magic → zstd, otherwise original LZ4 (`lz4_fallback_calls`); a zstd-magic hit that fails zstd decode also falls back to LZ4 before returning `0xC00004E0`. A zstd decompressed length other than 4096 returns `0xC0000102`. |
 | 2 | `SmPartition +0x8B4`, the `SmpDirtyStoreCreate` clamp immediate, the `SmStStart` check immediate | compressed-store size limit ← `MaxStoreSizeMB` (registry, default 128 GB) |
 | 3 | `MiStoreExtendVirtualPagefile` | Virtual Store Paging File cap ← `MaxStorePagefilePages` (registry, default 16 GB) |
-| 4 | `MiTrimOrAgeWorkingSet` entry trampoline (optional; installed only in full `zstd` mode) | Filter: `WorkingSetType == 0` (`[m+0xB8] & 0xF`, process working set) AND Memory Compression process (`[m+0x1FC]` = `EPROCESS.Flags3 & 0x40000000`, where `m` is `MMSUPPORT_INSTANCE*` = `EPROCESS+0x400`). Two-state driver flag `g_mc_trim_mode` (**default `0`**): `0` (`normal`, default) = tail-jump to original (native trim and aging); `1` (`keep-in-ram`) = **return 0 immediately, skipping BOTH trim and WSM-path aging** (plus `0x8`/`0x10` access-bit capture/reset and `MiAgeAweRegions`; non-hook paths like `MiSelfTrim`/`MiForcedTrim` are unaffected). `zstdctl mode normal` / `zstdctl mode keep-in-ram` only write `g_mc_trim_mode`; `.text` is never rewritten at runtime. (`ts2` / mode value `2` was removed and is rejected by the IOCTL.) |
+| 4 | `MiTrimOrAgeWorkingSet` entry trampoline (optional; installed only in full `zstd` mode) | Filter: `WorkingSetType == 0` (`[m+0xB8] & 0xF`, process working set) AND Memory Compression process (`[m+0x1FC]` = `EPROCESS.Flags3 & 0x40000000`, where `m` is `MMSUPPORT_INSTANCE*` = `EPROCESS+0x400`). Two-state driver flag `g_mc_trim_mode` (**default `0`**): `0` (`normal`, default) = tail-jump to original (native trim and aging); `1` (`keep-in-ram`) = **return 0 immediately, skipping BOTH trim and WSM-path aging** (plus `0x8`/`0x10` access-bit capture/reset and `MiAgeAweRegions`; non-hook paths like `MiSelfTrim`/`MiForcedTrim` are unaffected). `zstdctl mode normal` / `zstdctl mode keep-in-ram` only write `g_mc_trim_mode`; `.text` is never rewritten at runtime. Boot-time initial value of `g_mc_trim_mode` is `1` (`keep-in-ram`, set **before** the trim hook is installed) when registry `Parameters\KeepInRam=1`, otherwise `0` (`normal`, default); `UseOriginalLz4` or any degraded mode (`trim_hook=0`) forces `g_mc_trim_mode=0`. (`ts2` / mode value `2` was removed and is rejected by the IOCTL.) |
 | — | data offsets tied to the RSDS-validated build: `PspSystemPartition` (`0xFC7EE0`), `SmPartition` (`+0x18`), its store size (`+0x8B4`), the `MiTrimOrAgeWorkingSet` site signature | validated by the RSDS check above |
 
 Compression uses statically allocated, non-paged (`NonPagedPoolNx`) zstd contexts created with
@@ -164,6 +164,9 @@ once at `DriverEntry`):
   full normal `zstd` mode; `0` in `UseOriginalLz4` mode and in degraded modes — compression
   rollback or partial decompression-hook failure).
   `trim_mode` is `normal` or `keep-in-ram` **at boot time** (`g_mc_trim_mode` at `DriverEntry`).
+  It is `keep-in-ram` only when `KeepInRam=1` **and** the trim trampoline installed in full
+  `zstd` mode (`trim_hook=1`); with `UseOriginalLz4=1` or any degraded mode (`trim_hook=0`) it
+  is forced to `normal`.
   Runtime mode switches with `zstdctl` update `g_mc_trim_mode` and the live `trim_skip` stat,
   **not** `BootStatus`.
 - `use_original_lz4`: `0` or `1` (`UseOriginalLz4` registry DWORD read at boot).
@@ -185,7 +188,8 @@ powershell -ExecutionPolicy Bypass -File uninstall.ps1   # admin; reboot afterwa
 `uninstall.ps1` calls `sc.exe stop` / `sc.exe delete`, removes the `Parameters` subkey, the
 `BootStatus` value, `HKLM\SOFTWARE\ZstdPoc` and the service key, and deletes
 `System32\drivers\zstdpoc.sys` (scheduling deletion at next reboot via `MoveFileEx` if the file
-is still locked by the running kernel).
+is still locked by the running kernel). It also explicitly cleans `KeepInRam` along with the
+other `Parameters` values before deleting the `Parameters` subkey.
 
 Because `DriverUnload` is `NULL` and the running service is `NOT_STOPPABLE`, SCM keeps the running
 service record in memory (delete-pending) **until reboot**, even though its registry key is
@@ -203,6 +207,11 @@ New-Item -Path "HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters" -For
 Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters" -Name UseOriginalLz4 -Type DWord -Value 1
 # back to normal zstd mode (then reboot):
 Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters" -Name UseOriginalLz4 -Type DWord -Value 0
+
+# boot straight into keep-in-ram trim mode (no manual zstdctl switch needed after reboot):
+Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters" -Name KeepInRam -Type DWord -Value 1
+# boot back in normal trim mode (then reboot):
+Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters" -Name KeepInRam -Type DWord -Value 0
 ```
 
 | value | meaning | default | `patch_sizes.ps1` rule |
@@ -210,10 +219,13 @@ Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters" -N
 | `MaxStoreSizeMB` | per-process compressed-store size, MB | `0x20000` (128 GB) | `clamp(max(128 GB, 16 × RAM), 1 TB)` |
 | `MaxStorePagefilePages` | Virtual Store Paging File cap, 4 KB pages | `0x400000` (16 GB) | `round_up_1GB(max(16 GB, 4 × RAM))`, ≤ `0xFFFFFFFE` |
 | `UseOriginalLz4` | DWORD mode switch: `1` = "relax size limits only, still LZ4" (same `.sys` as normal mode, **not** a separate build). Installs **no codec hooks** (`codec_hooks=0/6`, native kernel LZ4 compress and decompress) and **no trim-skip hook** (`trim_hook=0`); forces `g_mc_trim_mode=0`; **still preallocates zstd CCtx/DCtx contexts**; still applies `MaxStoreSizeMB` / `MaxStorePagefilePages` size-limit patches (`limits=3/3`); reports `use_original_lz4=1` in `BootStatus`. Read only at `DriverEntry` → change requires reboot | `0` | not set by `patch_sizes.ps1` (set manually; `install.ps1` leaves it untouched) |
+| `KeepInRam` | DWORD boot trim mode: `1` = set `g_mc_trim_mode=1` (`keep-in-ram`) **before** installing the trim hook in full normal `zstd` mode, so after reboot MC trim+aging is skipped right from boot **without running `zstdctl mode keep-in-ram` manually** (`BootStatus` reports `trim_mode=keep-in-ram` and live `zstdctl` `trim_skip` is `1` from boot). Still `0` (`normal`) in `UseOriginalLz4=1` mode or **any** degraded mode (`trim_hook=0`: compression rollback, partial/missing decompression hooks, trim-hook install failure) — and `trim_mode` in `BootStatus` reflects this. Read only at `DriverEntry` → change requires reboot. After boot `zstdctl mode normal` / `keep-in-ram` can still switch `g_mc_trim_mode` at runtime. Why boot-time matters: pages written to the pagefile *before* switching are not recalled, so starting in `keep-in-ram` from `DriverEntry` (before the post-boot compression burst) keeps MC working set close to MC virtual size from the start | `0` | not set by `patch_sizes.ps1` (set manually; `install.ps1` and `patch_sizes.ps1` leave it untouched; `uninstall.ps1` removes it) |
 
 Legacy names `StoreCapMB`, `VspfCapPages` and `LZ4Only` are **not read** by the driver.
 `install.ps1` removes all three on install, `patch_sizes.ps1` removes all three as well, and
-`uninstall.ps1` removes them along with the new names.
+`uninstall.ps1` removes them along with the new names and `KeepInRam` (`uninstall.ps1` also
+removes the entire `Parameters` subkey and deletes the service). `install.ps1` and
+`patch_sizes.ps1` leave `UseOriginalLz4` and `KeepInRam` untouched.
 
 Lifting `MaxStoreSizeMB` costs non-paged pool for the per-store region pointer table
 (`MaxStoreSizeMB × 8` pointers × 8 bytes): 8 MB at 128 GB, 32 MB at 512 GB (32 GB RAM),
@@ -242,7 +254,8 @@ Lifting `MaxStoreSizeMB` costs non-paged pool for the per-store region pointer t
 
 Runtime toggles: `zstdctl mode normal` and `zstdctl mode keep-in-ram` (optional `[outfile]`)
 set `g_mc_trim_mode` to `0` / `1` (`.text` is not rewritten) and exit `0` on success, `1` on
-IOCTL failure. The boot default is **`normal`**. They fail cleanly when the trim trampoline is
+IOCTL failure. The boot default is **`normal`** unless `Parameters\KeepInRam=1` selected
+`keep-in-ram` at boot. They fail cleanly when the trim trampoline is
 not installed (e.g. `UseOriginalLz4` mode, compression rollback or partial decompression-hook
 failure where `trim_hook=0`), leaving `trim_skip=0`. `ts0`, `ts1`, `ts2`, `wt0/wt1` and `oc0/oc1` are **removed**: they print an error
 and exit `2` before opening the device or creating any output file. An unknown argument after

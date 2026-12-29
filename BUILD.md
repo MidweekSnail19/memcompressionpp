@@ -117,7 +117,9 @@ The driver is unsigned source. To load it on a test machine:
    - `limits=N/3`: how many of the three store-size limit immediates (`r_clamp`, `r_chk`,
      `r_vspf`) are patched and active (`limits=3/3` when relaxed, `limits=0/3` if reverted).
    - `trim_hook=1` / `0`: whether the `MiTrimOrAgeWorkingSet` trampoline is installed at boot.
-     `trim_mode=normal` (boot default) or `keep-in-ram` records `g_mc_trim_mode` at `DriverEntry`
+     `trim_mode=normal` (default) or `trim_mode=keep-in-ram` (when `Parameters\KeepInRam` is `1`
+     and full normal zstd mode installed the trim hook; forced `normal` in `UseOriginalLz4` or
+     any degraded `trim_hook=0` mode) records `g_mc_trim_mode` at `DriverEntry`
      time; `BootStatus` is written only at boot, so runtime switches with `zstdctl.exe mode
      normal` / `zstdctl.exe mode keep-in-ram` are read back from the live `trim_skip` field
      (`trim_skip=0` = `normal`, `trim_skip=1` = `keep-in-ram`) in `zstdctl` stats output.

@@ -44,8 +44,13 @@
  *        1 (keep-in-ram):  return 0 immediately - skips BOTH trim and WSM aging (plus
  *                          0x8/0x10 access-bit handling and MiAgeAweRegions)
  *      Only 0 and 1 are accepted: IOCTL values >= 2 are rejected with STATUS_INVALID_PARAMETER.
+ *      Boot-time trim mode comes from registry DWORD Parameters\KeepInRam (default 0): when 1,
+ *      g_mc_trim_mode is set to 1 BEFORE the trim hook is installed (full normal zstd mode only);
+ *      UseOriginalLz4 or any degraded mode (trim_hook=0: compression rollback, dec hooks not both
+ *      installed, trim hook install failure) forces g_mc_trim_mode = 0.  BootStatus trim_mode
+ *      truthfully reports this boot-time g_mc_trim_mode.
  *      zstdctl mode normal / zstdctl mode keep-in-ram only flips g_mc_trim_mode (boot default is
- *      normal = 0) - .text is never rewritten at runtime.
+ *      normal = 0 unless KeepInRam=1) - .text is never rewritten at runtime.
  *   4. All ntoskrnl code/immediate writes go through wp_write(): an MDL writable alias
  *      (MmMapLockedPagesSpecifyCache with BugCheckOnFailure=0 (5th arg, FALSE -> returns NULL
  *      on mapping failure instead of bugchecking) and Priority=NormalPagePriority |
@@ -1154,8 +1159,10 @@ static ULONG g_store_cap_mb = 0x20000;     /* per-process keyed store size, MB (
 static ULONG g_vspf_cap_pages = 0x400000;  /* Virtual Store Paging File cap, pages (registry MaxStorePagefilePages, default 16 GB) */
 static ULONG g_use_original_lz4_def = 0;
 static ULONG g_use_original_lz4 = 0;       /* registry Parameters\UseOriginalLz4: 1 = relax store caps only, keep native LZ4 codec */
+static ULONG g_keep_in_ram_def = 0;
+static ULONG g_keep_in_ram = 0;            /* registry Parameters\KeepInRam: 1 = boot in keep-in-ram trim mode (full zstd mode only) */
 static VOID zp_read_params(VOID) {
-    RTL_QUERY_REGISTRY_TABLE tab[4];
+    RTL_QUERY_REGISTRY_TABLE tab[5];
     memset(tab, 0, sizeof(tab));
     tab[0].Flags = RTL_QUERY_REGISTRY_DIRECT; tab[0].Name = L"MaxStoreSizeMB";
     tab[0].EntryContext = &g_store_cap_mb; tab[0].DefaultType = REG_DWORD; tab[0].DefaultData = &g_store_cap_mb; tab[0].DefaultLength = sizeof(ULONG);
@@ -1163,11 +1170,14 @@ static VOID zp_read_params(VOID) {
     tab[1].EntryContext = &g_vspf_cap_pages; tab[1].DefaultType = REG_DWORD; tab[1].DefaultData = &g_vspf_cap_pages; tab[1].DefaultLength = sizeof(ULONG);
     tab[2].Flags = RTL_QUERY_REGISTRY_DIRECT; tab[2].Name = L"UseOriginalLz4";
     tab[2].EntryContext = &g_use_original_lz4; tab[2].DefaultType = REG_DWORD; tab[2].DefaultData = &g_use_original_lz4_def; tab[2].DefaultLength = sizeof(ULONG);
-    /* tab[3] left all-zero as terminator */
+    tab[3].Flags = RTL_QUERY_REGISTRY_DIRECT; tab[3].Name = L"KeepInRam";
+    tab[3].EntryContext = &g_keep_in_ram; tab[3].DefaultType = REG_DWORD; tab[3].DefaultData = &g_keep_in_ram_def; tab[3].DefaultLength = sizeof(ULONG);
+    /* tab[4] left all-zero as terminator */
     RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\zstdpoc\\Parameters", tab, NULL, NULL);
     if (g_store_cap_mb < 0x100 || g_store_cap_mb > 0x100000) g_store_cap_mb = 0x20000;   /* clamp 256 MB .. 1 TB */
     if (g_vspf_cap_pages < 0x40000 || g_vspf_cap_pages > 0xFFFFFFFE) g_vspf_cap_pages = 0x400000;  /* clamp 1 GB .. 16 TB */
     g_use_original_lz4 = g_use_original_lz4 ? 1 : 0;
+    g_keep_in_ram = g_keep_in_ram ? 1 : 0;
 }
 
 /* Apply the store capacity relaxation patches (r_clamp, r_chk, r_vspf immediates via wp_write
@@ -1447,8 +1457,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
             g_mc_trim_mode = 0;
         }
 
-        /* 3) Trim-skip trampoline only in full normal zstd mode (g_mc_trim_mode defaults to 0). */
+        /* 3) Trim-skip trampoline only in full normal zstd mode.  KeepInRam=1 sets
+         *    g_mc_trim_mode = 1 BEFORE installing the trim hook. */
         if (normal_mode) {
+            g_mc_trim_mode = g_keep_in_ram ? 1 : 0;
 #ifndef ZP_NO_TRIMSKIP
             UCHAR s4[96];
             int q = zp_build_ts_tramp(s4, (ULONG64)&g_mc_trim_mode, (ULONG64)(g_nt + r_ts + 5));
@@ -1473,6 +1485,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
             }
 #endif
         }
+
+        /* KeepInRam invariant: UseOriginalLz4 or ANY degraded mode (trim_hook == 0) forces 0. */
+        if (!g_ts_rva || !g_ts_cave) g_mc_trim_mode = 0;
 
         /* 4) Store capacity patches (r_clamp in locked PAGE; r_chk / r_vspf in .text):
          *    NEVER call zp_apply_store_caps when neither decompression hook is installed. */
