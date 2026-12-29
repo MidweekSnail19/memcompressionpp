@@ -9,12 +9,12 @@
  *   aborts before touching the kernel (BootStatus explains why).
  *
  *   1. Store Manager format-0 (LZ4) codec call sites -> zstd 1.6.0 level 1 wrappers:
- *        LZ4_compress_fast_extState_fastReset  -> ZcCompress0    (format-0 compress)
- *        RtlLz4CompressDictPrefix              -> ZcCompressP    (format-0 compress, dict prefix)
- *        RtlLz4HCCompress                      -> ZcCompressHC   (format-0 compress, HC)
- *        RtlLz4HCCompressDictPrefix            -> ZcCompressHCP  (format-0 compress, HC + dict prefix)
- *        RtlLz4Decompress                      -> ZcDecompress0  (format-0 decompress)
- *        RtlLz4DecompressDictPrefix            -> ZcDecompressP  (format-0 decompress, dict prefix)
+ *        LZ4_compress_fast_extState_fastReset  -> zstd_compress    (format-0 compress)
+ *        RtlLz4CompressDictPrefix              -> zstd_compress_dict    (format-0 compress, dict prefix)
+ *        RtlLz4HCCompress                      -> zstd_compress_hc   (format-0 compress, HC)
+ *        RtlLz4HCCompressDictPrefix            -> zstd_compress_hc_dict  (format-0 compress, HC + dict prefix)
+ *        RtlLz4Decompress                      -> zstd_page_decompress  (format-0 decompress)
+ *        RtlLz4DecompressDictPrefix            -> zstd_page_decompress_dict  (format-0 decompress, dict prefix)
  *      Pages compressed before the driver was loaded (and any LZ4 pages written while only
  *      decompression hooks are active) are read back through the original LZ4 functions
  *      (g_orig_dec0 / g_orig_decP - fb_calls).  Hooks are installed decompression-first;
@@ -31,19 +31,19 @@
  *        VspfCapPages  -> MiStoreExtendVirtualPagefile (Virtual Store Paging File cap)
  *        LZ4Only       -> DWORD (default 0): 1 = apply the size-limit patches only and keep
  *                         native LZ4 compression/decompression (no codec hooks, no trim-skip
- *                         hook, g_trim_skip=0); zstd contexts are still preallocated and
+ *                         hook, g_mc_trim_mode=0); zstd contexts are still preallocated and
  *                         BootStatus reports mode=lz4only and p=000000.
  *      (the structure offsets +0x8B4 and the PspSystemPartition global 0xFC7EE0 are tied to
  *       the RSDS-validated kernel build)
  *   3. trim-skip: MiTrimOrAgeWorkingSet entry trampoline, active only on process working
  *      sets (WorkingSetType [m+0xB8] & 0xF == 0) of the Memory Compression process
  *      (m = EPROCESS + 0x400 so [m+0x1FC] = EPROCESS Flags3 & 0x40000000).  The two-state
- *      global flag g_trim_skip (default 0) selects:
+ *      global flag g_mc_trim_mode (default 0) selects:
  *        0 (ts0, default): pass through to the original function with original flags
  *        1 (ts1):          return 0 immediately - skips BOTH trim and WSM aging (plus
  *                          0x8/0x10 access-bit handling and MiAgeAweRegions)
  *      Only 0 and 1 are accepted: IOCTL values >= 2 are rejected with STATUS_INVALID_PARAMETER.
- *      zstdctl ts0/ts1 only flips g_trim_skip - .text is never rewritten at runtime.
+ *      zstdctl ts0/ts1 only flips g_mc_trim_mode - .text is never rewritten at runtime.
  *   4. All ntoskrnl code/immediate writes go through wp_write(): an MDL writable alias
  *      (mapped with MdlMappingNoExecute then set to PAGE_READWRITE, SEH-guarded and
  *      MmIsAddressValid pre-checked per page) written by one CPU inside a KeIpiGenericCall
@@ -99,7 +99,7 @@ static ULONG g_page_start = 0, g_page_end = 0;   /* ntoskrnl PAGE (pageable) sec
 static PVOID g_page_lock = NULL;      /* MmLockPagableDataSection handle (kept locked on success) */
 static ULONG g_ts_rva = 0;        /* MiTrimOrAgeWorkingSet entry RVA (trim-skip site) */
 static UCHAR *g_ts_cave = NULL;   /* trim-skip trampoline */
-static volatile LONG g_trim_skip = 0; /* 0 = ts0 native pass-through (default), 1 = ts1 skip trim+aging; read by trampoline */
+static volatile LONG g_mc_trim_mode = 0; /* 0 = ts0 native pass-through (default), 1 = ts1 skip trim+aging; read by trampoline */
 static ULONG g_rva_ks_clamp = 0, g_rva_ks_chk = 0, g_rva_vspf = 0;
 
 /* original LZ4 decompressors (call targets discovered by the signature scan) */
@@ -289,7 +289,7 @@ static void zp_pretouch_src(const UCHAR *src, ULONG srcSize)
  * Disassembly of the caller (SmStoreCompressBuffer, 0x4ea8f0) + the kernel LZ4 fastReset (0x602af0):
  * the source is always one 4 KB page (srcSize 0x1000 is fixed inside the kernel's LZ4 function) and
  * dstCapacity (5th argument, also passed as r9d) is the constant 0xF90 (3984). */
-static LONG ZcCompress0(void *state, const UCHAR *src, UCHAR *dst, ULONG a4, ULONG a5, ULONG a6)
+static LONG zstd_compress(void *state, const UCHAR *src, UCHAR *dst, ULONG a4, ULONG a5, ULONG a6)
 {
     int idx; size_t r; ULONG cap = a5;
     UNREFERENCED_PARAMETER(state); UNREFERENCED_PARAMETER(a4); UNREFERENCED_PARAMETER(a6);
@@ -305,7 +305,7 @@ static LONG ZcCompress0(void *state, const UCHAR *src, UCHAR *dst, ULONG a4, ULO
 }
 
 /* RtlLz4CompressDictPrefix(state, prefix, src, r9d, dst, dstCap, pFinal) -> NTSTATUS */
-static NTSTATUS ZcCompressP(void *state, const UCHAR *prefix, const UCHAR *src, ULONG r9d, UCHAR *dst, ULONG dstCap, ULONG *pFinal)
+static NTSTATUS zstd_compress_dict(void *state, const UCHAR *prefix, const UCHAR *src, ULONG r9d, UCHAR *dst, ULONG dstCap, ULONG *pFinal)
 {
     int idx; size_t r; ULONG cap = dstCap;
     UNREFERENCED_PARAMETER(state); UNREFERENCED_PARAMETER(prefix); UNREFERENCED_PARAMETER(r9d);
@@ -327,7 +327,7 @@ static NTSTATUS ZcCompressP(void *state, const UCHAR *prefix, const UCHAR *src, 
  * The HC wrappers are independent so their level can be tuned separately later; both use
  * the same preallocated level-1 zstd CCtx pool for now.  The original wrappers return 0 on
  * success and write *pFinal, or 0xC0000023 on failure without touching *pFinal. */
-static LONG ZcCompressHC(void *state, const UCHAR *src, void *unused_r8,
+static LONG zstd_compress_hc(void *state, const UCHAR *src, void *unused_r8,
                          UCHAR *dst, ULONG dstCap, ULONG *pFinal, ULONG level)
 {
     int idx; size_t r; ULONG cap = dstCap;
@@ -344,7 +344,7 @@ static LONG ZcCompressHC(void *state, const UCHAR *src, void *unused_r8,
     if (pFinal) *pFinal = (ULONG)r;
     return 0;
 }
-static LONG ZcCompressHCP(void *state, void *dictCtx, const UCHAR *src, void *unused_r9,
+static LONG zstd_compress_hc_dict(void *state, void *dictCtx, const UCHAR *src, void *unused_r9,
                           UCHAR *dst, ULONG dstCap, ULONG *pFinal, ULONG level)
 {
     int idx; size_t r; ULONG cap = dstCap;
@@ -365,7 +365,7 @@ static LONG ZcCompressHCP(void *state, void *dictCtx, const UCHAR *src, void *un
 /* RtlLz4Decompress(rcx=src, edx=srcSize, r8=dst, r9d=dstSize, pFinal) -> 0 / negative.
  * A zstd magic hit that is not a valid zstd frame may be a raw LZ4 block whose first bytes are
  * 28 B5 2F FD: fall back to the original LZ4 routine before reporting a failure. */
-static LONG ZcDecompress0(const UCHAR *src, ULONG srcSize, UCHAR *dst, ULONG dstSize, ULONG *pFinal)
+static LONG zstd_page_decompress(const UCHAR *src, ULONG srcSize, UCHAR *dst, ULONG dstSize, ULONG *pFinal)
 {
     LONG ret;
     if (zstd_magic(src, srcSize)) {
@@ -402,7 +402,7 @@ static LONG ZcDecompress0(const UCHAR *src, ULONG srcSize, UCHAR *dst, ULONG dst
 }
 
 /* RtlLz4DecompressDictPrefix(src, srcSize, dst, dstSize, a5, a6, pFinal) -> 0 / negative */
-static LONG ZcDecompressP(const UCHAR *src, ULONG srcSize, UCHAR *dst, ULONG dstSize, ULONG64 a5, ULONG64 a6, ULONG *pFinal)
+static LONG zstd_page_decompress_dict(const UCHAR *src, ULONG srcSize, UCHAR *dst, ULONG dstSize, ULONG64 a5, ULONG64 a6, ULONG *pFinal)
 {
     LONG ret;
     if (zstd_magic(src, srcSize)) {
@@ -724,11 +724,15 @@ static int zp_check_rsds(void)
 }
 
 /* Tracked codec call hooks.  Fixed index order is used by p= in BootStatus and matches
- * user-facing hook numbering #1..#6:
- *   [0] sf  (#1 ZcCompress0)   [1] sc (#2 ZcCompressP)  [2] sd (#3 ZcDecompress0)
- *   [3] sq  (#4 ZcDecompressP) [4] sh (#5 ZcCompressHC) [5] shp (#6 ZcCompressHCP)
- * p= prints six characters in the order sf, sc, sd, sq, sh, shp: p=111111 all six active,
- * p=001100 only the two decompression hooks active. */
+ * user-facing hook numbering #1..#6 (site RVA local names in DriverEntry):
+ *   [0] site_compress_fast_reset        (#1 zstd_compress)
+ *   [1] site_compress_dict_prefix       (#2 zstd_compress_dict)
+ *   [2] site_decompress                 (#3 zstd_page_decompress)
+ *   [3] site_decompress_dict_prefix     (#4 zstd_page_decompress_dict)
+ *   [4] site_compress_hc                (#5 zstd_compress_hc)
+ *   [5] site_compress_hc_dict_prefix    (#6 zstd_compress_hc_dict)
+ * p= prints six digits in indices 0..5 order: p=111111 all six active,
+ * p=001100 only the two decompression hooks (indices 2, 3) active. */
 typedef struct {
     ULONG rva;
     ULONG expect_rva;
@@ -778,11 +782,13 @@ static int zp_patch_hook(int idx, void *target)
     return 1;
 }
 
-/* Roll back ONLY compression hooks (sf, sc, sh, shp = indices 0, 1, 4, 5); decompression hooks
- * (sd, sq = indices 2, 3) are deliberately kept installed so Store pages that were already
- * compressed with zstd before the rollback remain decodable, while new pages are native LZ4
- * (decoded through ZcDecompress0/P's LZ4 fallback).  Returns 1 iff all touched compression sites
- * are verified byte-for-byte back to original. */
+/* Roll back ONLY compression hooks (indices 0, 1, 4, 5: site_compress_fast_reset,
+ * site_compress_dict_prefix, site_compress_hc, site_compress_hc_dict_prefix);
+ * decompression hooks (indices 2, 3: site_decompress, site_decompress_dict_prefix)
+ * are deliberately kept installed so Store pages that were already compressed with zstd
+ * before the rollback remain decodable, while new pages are native LZ4 (decoded through
+ * zstd_page_decompress / zstd_page_decompress_dict's LZ4 fallback).  Returns 1 iff all
+ * touched compression sites are verified byte-for-byte back to original. */
 static int zp_rollback_comp_keep_dec(void)
 {
     static const int comp_idx[4] = { 0, 1, 4, 5 };
@@ -897,7 +903,7 @@ static void put_abs_jmp(UCHAR *p, ULONG64 target)
  * (69) or 0 on internal error.  Layout (verified against objdump of the emitted bytes):
  *   test byte [rcx+0xB8],0xF / jne orig        (WorkingSetType must be 0 = process WS)
  *   mov eax,[rcx+0x1FC] / test eax,0x40000000 / je orig   (MC Flags3 bit)
- *   mov rax,&g_trim_skip
+ *   mov rax,&g_mc_trim_mode
  *   cmp dword [rax],1 / jne orig               (only 1 skips; 0 or any other value runs orig)
  *   xor eax,eax / ret
  * orig:   mov [rsp+0x10],rbx / movabs rax,back / jmp rax */
@@ -990,7 +996,7 @@ static NTSTATUS zp_dispatch(PDEVICE_OBJECT dev, PIRP irp)
         irp->IoStatus.Information = 0;
         if (g_ts_rva && g_ts_cave) {
             if (en > 1) st = STATUS_INVALID_PARAMETER;
-            else g_trim_skip = (LONG)en;  /* 0 = ts0, 1 = ts1; .text is never rewritten */
+            else g_mc_trim_mode = (LONG)en;  /* 0 = ts0, 1 = ts1; .text is never rewritten */
         } else {
             st = STATUS_INVALID_DEVICE_REQUEST;
         }
@@ -1010,7 +1016,7 @@ static NTSTATUS zp_dispatch(PDEVICE_OBJECT dev, PIRP irp)
         s->ks_clamp = g_rva_ks_clamp ? (ULONG64)*(ULONG *)(g_nt + g_rva_ks_clamp + 1) : 0;
         s->ks_chk = g_rva_ks_chk ? (ULONG64)*(ULONG *)(g_nt + g_rva_ks_chk + 3) : 0;
         s->ks4 = g_ts_rva ? (ULONG64)g_nt[g_ts_rva] : 0;
-        s->trim_skip = (ULONG64)g_trim_skip;
+        s->trim_skip = (ULONG64)g_mc_trim_mode;
 #ifdef ZP_DEBUG_IOCTLS
         s->ws_pid = (ULONG64)g_ws_pid; s->ws_old_min = g_ws_old_min; s->ws_old_max = g_ws_old_max; s->ws_flags_old = (ULONG64)g_ws_flags_old;
 #endif
@@ -1156,8 +1162,10 @@ static int zp_apply_store_caps(ULONG r_clamp, ULONG r_chk, ULONG r_vspf, UCHAR *
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
-    ULONG ff = 0, fc = 0, fd = 0, fq = 0, sf = 0, sc = 0, sd = 0, sq = 0;
-    ULONG fhc = 0, fhcp = 0, sh = 0, shp = 0;
+    ULONG fn_compress_fast_reset = 0, fn_compress_dict_prefix = 0, fn_decompress = 0, fn_decompress_dict_prefix = 0;
+    ULONG fn_compress_hc = 0, fn_compress_hc_dict_prefix = 0;
+    ULONG site_compress_fast_reset = 0, site_compress_dict_prefix = 0, site_decompress = 0, site_decompress_dict_prefix = 0;
+    ULONG site_compress_hc = 0, site_compress_hc_dict_prefix = 0;
     ULONG r_ts = 0, r_clamp = 0, r_chk = 0, r_vspf = 0;
     UCHAR *cave = NULL, *cave_ts = NULL;
     UCHAR *psp = NULL, *smp = NULL;
@@ -1192,21 +1200,25 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         static const UCHAR p_hcp[] = {0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xec,0x30,0x8b,0x82,0x40,0x00,0x04,0x00,0x49,0x8b,0xf8,0x48,0x03,0x82,0x38,0x00,0x04,0x00};
         static const UCHAR pre_hc[] = {0x48,0x89,0x44,0x24,0x28,0x44,0x89,0x4c,0x24,0x20,0x4c,0x8b,0xcd};
         static const UCHAR pre_hcp[] = {0x45,0x89,0x4b,0xb0,0x4d,0x89,0x43,0xa8,0x4c,0x8b,0xc6};
-        sf = find_site(p_fast, sizeof(p_fast), pre_fast, sizeof(pre_fast), &ff);
-        sc = find_site(p_dictc, sizeof(p_dictc), pre_dictc, sizeof(pre_dictc), &fc);
-        sq = find_site(p_dictd, sizeof(p_dictd), pre_dictd, sizeof(pre_dictd), &fq);
-        sh = find_site(p_hc, sizeof(p_hc), pre_hc, sizeof(pre_hc), &fhc);
-        shp = find_site(p_hcp, sizeof(p_hcp), pre_hcp, sizeof(pre_hcp), &fhcp);
+        site_compress_fast_reset = find_site(p_fast, sizeof(p_fast), pre_fast, sizeof(pre_fast), &fn_compress_fast_reset);
+        site_compress_dict_prefix = find_site(p_dictc, sizeof(p_dictc), pre_dictc, sizeof(pre_dictc), &fn_compress_dict_prefix);
+        site_decompress_dict_prefix = find_site(p_dictd, sizeof(p_dictd), pre_dictd, sizeof(pre_dictd), &fn_decompress_dict_prefix);
+        site_compress_hc = find_site(p_hc, sizeof(p_hc), pre_hc, sizeof(pre_hc), &fn_compress_hc);
+        site_compress_hc_dict_prefix = find_site(p_hcp, sizeof(p_hcp), pre_hcp, sizeof(pre_hcp), &fn_compress_hc_dict_prefix);
         /* the non-prefix LZ4 decompress call sits 12 bytes after the dict-prefix call: jmp +0x0a; mov [rsp+20h],rax; call */
-        if (sq) {
-            UCHAR *q = g_nt + sq;
+        if (site_decompress_dict_prefix) {
+            UCHAR *q = g_nt + site_decompress_dict_prefix;
             if (q[5] == 0xEB && q[6] == 0x0A && q[7] == 0x48 && q[8] == 0x89 && q[9] == 0x44 && q[10] == 0x24 && q[11] == 0x20 && q[12] == 0xE8) {
                 LONG d = *(LONG *)(q + 13);
-                fd = (ULONG)((ULONG64)(q + 17 + d) - (ULONG64)g_nt);
-                sd = sq + 12;
+                fn_decompress = (ULONG)((ULONG64)(q + 17 + d) - (ULONG64)g_nt);
+                site_decompress = site_decompress_dict_prefix + 12;
             }
         }
-        sa(" f="); shex(sf); sa("/"); shex(sc); sa("/"); shex(sd); sa("/"); shex(sq);
+        sa(" f=");
+        shex(site_compress_fast_reset); sa("/");
+        shex(site_compress_dict_prefix); sa("/");
+        shex(site_decompress); sa("/");
+        shex(site_decompress_dict_prefix);
 
         cave = find_cave(96);
         /* trim-skip site */
@@ -1241,7 +1253,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         psp = *(UCHAR **)(g_nt + 0xFC7EE0);
         smp = psp ? *(UCHAR **)(psp + 0x18) : NULL;
 
-        if (!(ff && fc && fd && fq && fhc && fhcp && sf && sc && sh && shp && sd && sq)) { zp_unlock_page(); sa(" ABORT_SIG"); write_status(); return STATUS_UNSUCCESSFUL; }
+        if (!(fn_compress_fast_reset && fn_compress_dict_prefix && fn_decompress && fn_decompress_dict_prefix && fn_compress_hc && fn_compress_hc_dict_prefix && site_compress_fast_reset && site_compress_dict_prefix && site_compress_hc && site_compress_hc_dict_prefix && site_decompress && site_decompress_dict_prefix)) { zp_unlock_page(); sa(" ABORT_SIG"); write_status(); return STATUS_UNSUCCESSFUL; }
         if (!cave || !r_ts || !cave_ts || (cave_ts < cave + 96 && cave_ts + 96 > cave)) { zp_unlock_page(); sa(" ABORT_CAVE"); write_status(); return STATUS_UNSUCCESSFUL; }
         /* Section residency facts verified on baseline ntoskrnl:
          * r_clamp=0xA4565C is inside PAGE [0x704000, 0xB5E928); r_chk=0x3E7E1C, r_vspf=0x4F6B88
@@ -1260,7 +1272,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
 
     /* ---- phase B: apply patches (all writes via MDL-backed wp_write) ----
        Residency rules:
-       - Patch decompression hooks (sd, sq) FIRST, before any compression hook.
+       - Patch decompression hooks (site_decompress, site_decompress_dict_prefix) FIRST, before any compression hook.
        - Never install compression hooks unless BOTH decompression hooks are active.
        - On compression hook failure, stop installing further compression hooks, roll back
          already-installed compression hooks to LZ4 and KEEP decompression hooks active.
@@ -1268,22 +1280,22 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
          return STATUS_SUCCESS so this driver image and its caves remain resident;
          zp_unlock_page() is never called on such paths (PAGE stays locked while resident).
        - Only paths that never wrote any hook may return failure. */
-    g_orig_dec0 = (orig_dec0_t)(g_nt + fd);
-    g_orig_decP = (orig_decP_t)(g_nt + fq);
-    g_hk[0].rva = sf; g_hk[0].expect_rva = ff;  g_hk[0].cave_off = 0;    /* #1 sf  ZcCompress0 */
-    g_hk[1].rva = sc; g_hk[1].expect_rva = fc;  g_hk[1].cave_off = 16;   /* #2 sc  ZcCompressP */
-    g_hk[2].rva = sd; g_hk[2].expect_rva = fd;  g_hk[2].cave_off = 32;   /* #3 sd  ZcDecompress0 */
-    g_hk[3].rva = sq; g_hk[3].expect_rva = fq;  g_hk[3].cave_off = 48;   /* #4 sq  ZcDecompressP */
-    g_hk[4].rva = sh; g_hk[4].expect_rva = fhc; g_hk[4].cave_off = 64;   /* #5 sh  ZcCompressHC */
-    g_hk[5].rva = shp; g_hk[5].expect_rva = fhcp; g_hk[5].cave_off = 80; /* #6 shp ZcCompressHCP */
+    g_orig_dec0 = (orig_dec0_t)(g_nt + fn_decompress);
+    g_orig_decP = (orig_decP_t)(g_nt + fn_decompress_dict_prefix);
+    g_hk[0].rva = site_compress_fast_reset; g_hk[0].expect_rva = fn_compress_fast_reset;  g_hk[0].cave_off = 0;    /* #1 site_compress_fast_reset  zstd_compress */
+    g_hk[1].rva = site_compress_dict_prefix; g_hk[1].expect_rva = fn_compress_dict_prefix;  g_hk[1].cave_off = 16;   /* #2 site_compress_dict_prefix  zstd_compress_dict */
+    g_hk[2].rva = site_decompress; g_hk[2].expect_rva = fn_decompress;  g_hk[2].cave_off = 32;   /* #3 site_decompress  zstd_page_decompress */
+    g_hk[3].rva = site_decompress_dict_prefix; g_hk[3].expect_rva = fn_decompress_dict_prefix;  g_hk[3].cave_off = 48;   /* #4 site_decompress_dict_prefix  zstd_page_decompress_dict */
+    g_hk[4].rva = site_compress_hc; g_hk[4].expect_rva = fn_compress_hc; g_hk[4].cave_off = 64;   /* #5 site_compress_hc  zstd_compress_hc */
+    g_hk[5].rva = site_compress_hc_dict_prefix; g_hk[5].expect_rva = fn_compress_hc_dict_prefix; g_hk[5].cave_off = 80; /* #6 site_compress_hc_dict_prefix zstd_compress_hc_dict */
 
     if (g_lz4_only) {
         /* LZ4Only registry mode ("relax caps only, still LZ4"): same binary, zstd contexts
          * were allocated by zp_init_ctx() above, but NO codec hook and NO trim-skip hook is
-         * installed.  g_trim_skip is forced to 0; only store size limits are relaxed so pages
+         * installed.  g_mc_trim_mode is forced to 0; only store size limits are relaxed so pages
          * use native kernel LZ4 for both compress and decompress. */
         int cap_ok;
-        g_trim_skip = 0;
+        g_mc_trim_mode = 0;
         g_ts_rva = 0; g_ts_cave = NULL;
         cap_ok = zp_apply_store_caps(r_clamp, r_chk, r_vspf, smp);
         sa(" p=000000 mode=lz4only lz4only=1 rb=");
@@ -1293,12 +1305,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     {
         UCHAR tbuf[96];
         memset(tbuf, 0xCC, sizeof(tbuf));
-        put_abs_jmp(tbuf + 0, (ULONG64)&ZcCompress0);
-        put_abs_jmp(tbuf + 16, (ULONG64)&ZcCompressP);
-        put_abs_jmp(tbuf + 32, (ULONG64)&ZcDecompress0);
-        put_abs_jmp(tbuf + 48, (ULONG64)&ZcDecompressP);
-        put_abs_jmp(tbuf + 64, (ULONG64)&ZcCompressHC);
-        put_abs_jmp(tbuf + 80, (ULONG64)&ZcCompressHCP);
+        put_abs_jmp(tbuf + 0, (ULONG64)&zstd_compress);
+        put_abs_jmp(tbuf + 16, (ULONG64)&zstd_compress_dict);
+        put_abs_jmp(tbuf + 32, (ULONG64)&zstd_page_decompress);
+        put_abs_jmp(tbuf + 48, (ULONG64)&zstd_page_decompress_dict);
+        put_abs_jmp(tbuf + 64, (ULONG64)&zstd_compress_hc);
+        put_abs_jmp(tbuf + 80, (ULONG64)&zstd_compress_hc_dict);
         if (!wp_write(cave, tbuf, sizeof(tbuf))) {
             /* Still zero hooks written anywhere. */
             zp_unlock_page(); sa(" FAIL_CAVE"); write_status(); return STATUS_UNSUCCESSFUL;
@@ -1308,13 +1320,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     {
         int r_sd, r_sq, comp_failed = 0, rb_state = 0;
         int normal_mode = 0;
-        /* 1) Decompression hooks first (sd #3 and sq #4). */
+        /* 1) Decompression hooks first (site_decompress #3 and site_decompress_dict_prefix #4). */
         r_sd = zp_patch_hook(2, cave + 32);
         r_sq = zp_patch_hook(3, cave + 48);
 
         /* 2) Compression hooks ONLY if both decompression hooks succeeded. */
         if (r_sd == 1 && r_sq == 1) {
-            static const int comp_order[4] = { 0, 1, 4, 5 };   /* sf (#1), sc (#2), sh (#5), shp (#6) */
+            static const int comp_order[4] = { 0, 1, 4, 5 };   /* site_compress_fast_reset (#1), site_compress_dict_prefix (#2), site_compress_hc (#5), site_compress_hc_dict_prefix (#6) */
             int k;
             for (k = 0; k < 4; k++) {
                 int i = comp_order[k];
@@ -1322,7 +1334,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
             }
             if (comp_failed) {
                 int rb_ok;
-                g_trim_skip = 0;
+                g_mc_trim_mode = 0;
                 rb_ok = zp_rollback_comp_keep_dec();
                 rb_state = rb_ok ? 1 : 2;   /* 1 = comp rolled back clean & dec kept; 2 = restore verify error */
             } else {
@@ -1330,14 +1342,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
             }
         } else {
             /* Dec hooks not both active: compression hooks are never installed. */
-            g_trim_skip = 0;
+            g_mc_trim_mode = 0;
         }
 
-        /* 3) Trim-skip trampoline only in full normal zstd mode (g_trim_skip defaults to 0). */
+        /* 3) Trim-skip trampoline only in full normal zstd mode (g_mc_trim_mode defaults to 0). */
         if (normal_mode) {
 #ifndef ZP_NO_TRIMSKIP
             UCHAR s4[96];
-            int q = zp_build_ts_tramp(s4, (ULONG64)&g_trim_skip, (ULONG64)(g_nt + r_ts + 5));
+            int q = zp_build_ts_tramp(s4, (ULONG64)&g_mc_trim_mode, (ULONG64)(g_nt + r_ts + 5));
             if (q > 0 && q <= (int)sizeof(s4) && wp_write(cave_ts, s4, (SIZE_T)q)) {
                 UCHAR j4[5];
                 LONG rel = (LONG)((ULONG64)cave_ts - (ULONG64)(g_nt + r_ts + 5));
@@ -1349,10 +1361,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
                     g_any_hook_written = 1;
                 } else {
                     if (memcmp(g_nt + r_ts, g_ts_orig5, 5) != 0) wp_write(g_nt + r_ts, g_ts_orig5, 5);
-                    g_ts_orig_saved = 0; g_ts_rva = 0; g_ts_cave = NULL; g_trim_skip = 0;
+                    g_ts_orig_saved = 0; g_ts_rva = 0; g_ts_cave = NULL; g_mc_trim_mode = 0;
                 }
             } else {
-                g_trim_skip = 0;
+                g_mc_trim_mode = 0;
             }
 #endif
         }
