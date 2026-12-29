@@ -28,8 +28,14 @@ the data-structure offsets and global pointers listed in the last row.
 
 Compression uses statically allocated, non-paged (`NonPagedPoolNx`) zstd contexts created with
 `ZSTD_initStaticCCtx`/`ZSTD_initStaticDCtx` at load and handed out through a lock-free slot
-bitmap; there is no pool allocation on the compress/decompress path. All `.text` writes go
-through a `KeIpiGenericCall` barrier (every other CPU parked at IPI level) with per-CPU CR0.WP.
+bitmap; there is no pool allocation on the compress/decompress path. A decompression holds its
+slot with IRQL raised to `DISPATCH_LEVEL` (when the caller is below it), so a preempted thread
+cannot pin a slot indefinitely; a `slot_miss` counter records any acquire failure. All `.text`
+writes go through a `KeIpiGenericCall` barrier (every other CPU parked at IPI level) with
+per-CPU CR0.WP. The pageable `PAGE` section containing the `SmpDirtyStoreCreate` clamp is
+locked with `MmLockPagableDataSection` before scanning/patching and stays locked, so the
+IPI-level write cannot fault and memory pressure cannot trim the patch back to the on-disk
+`0x40000`.
 
 The overcommit PoC of earlier builds has been removed (`g_oc_on = 0`); the commit limit stays
 stock. `DriverUnload` is `NULL` on purpose: unloading while compressed pages reference the zstd
@@ -61,10 +67,11 @@ enables test signing if needed (language-independent check), copies the driver t
 `ImagePath=\SystemRoot\System32\drivers\zstdpoc.sys`) and writes the size parameters
 (`patch_sizes.ps1`, derived from RAM). It does not touch PatchGuard.
 
-`BootStatus` looks like `ntbase=0xfffff... rsds=ok ... f=.../.../.../... p=1111 ... DONE`
-when all four codec sites were patched (`p=<f>/<c>/<d>/<q>`; values other than 1 mean failed).
-Failures are explicit: `RSDS_MISMATCH`, `ABORT_SIG`, `ABORT_CAVE`, `ABORT_DEC`, `ABORT_SMP`,
-`ABORT_CTX`.
+`BootStatus` looks like `ntbase=0xfffff... rsds=ok lk=1 f=.../.../.../... p=1111 ... DONE`
+when the `PAGE` section was locked (`lk=1`), all four codec sites were patched (`p=<f>/<c>/<d>/<q>`;
+values other than 1 mean failed) and the store-size/trim patches were applied. Failures are
+explicit: `RSDS_MISMATCH`, `ABORT_PAGELOCK`, `ABORT_SIG`, `ABORT_CAVE`, `ABORT_DEC`, `ABORT_SMP`,
+`ABORT_CTX`, `FAIL_PATCH`. Any abort after the lock releases the `PAGE` section again.
 
 ## Uninstall
 
@@ -92,8 +99,9 @@ Lifting `StoreCapMB` costs non-paged pool for the per-store region pointer table
 
 `zstdctl.exe [outfile]` — read driver counters (default output `C:\zstdctl.txt`):
 `comp_calls/comp_bytes/comp_err` (zstd compress), `dec_calls/dec_bytes/dec_err` (zstd
-decompress), `fb_calls/fb_err` (LZ4 fallback), `ks_*` (store-size patch), `ks4` (first byte at
-the trim site: `e9` = trampoline installed), `trim_skip` (1 = trim-skip on, 0 = off).
+decompress), `fb_calls/fb_err` (LZ4 fallback), `slot_miss` (DCtx slot acquire failures),
+`ks_*` (store-size patch), `ks4` (first byte at the trim site: `e9` = trampoline installed),
+`trim_skip` (1 = trim-skip on, 0 = off).
 
 Runtime toggles: `zstdctl ts0` / `ts1` (trim-skip off / on). `ws` and `wd <sec>` exist only in
 a driver built with `-DZP_DEBUG_IOCTLS`; the default build rejects them. `wt0/wt1` and
@@ -116,13 +124,35 @@ Measured with the pre-hardening oc0 build (zstd + ts0, same feature set as this 
 - Per-page microbenchmark (4 KB pages, user mode): zstd level 1 **626 B/page** vs LZ4 fast
   **879 B/page**; compress 6.3 vs 2.2 µs/page, decompress 2.3 vs 0.64 µs/page.
 
-Not yet re-measured on the current hardened build (see the report that accompanies this
-change); `zstd + ts1` (trim-skip ON) has only been exercised on earlier PoC builds, not on this
-release build.
+Not yet re-measured on the current hardened build in this round; `zstd + ts1` (trim-skip ON)
+has only been exercised on earlier PoC builds, not on this release build. No same-round native
+LZ4 control run was performed for this build, so the numbers above must not be read as the new
+build having overtaken native LZ4 on latency.
 
 ## Notes / limitations
 
 - Format-0 (LZ4) path only. Pages compressed by LZ4 before load still decompress via LZ4.
 - The kernel build is validated by RSDS; a different build is refused. The data offsets in
   the table above remain tied to `10.0.26100.10248`.
+- **Worst-case decompression stack depth (static estimate):** about **2.3 KB** from the hook
+  entry through the deepest zstd 1.6.0 path — `ZcDecompress0` **2296 B**, `ZcDecompressP`
+  **2312 B** (sum of saved-register/`sub rsp` frames plus 8-byte call return addresses along
+  the longest direct/tail-call path; no `___chkstk_ms` or large local array in that reachable
+  set). The stack pointer low-water mark was **not measured live**.
+- **Trade-off — `PAGE` section lock:** locking the pageable `PAGE` section pins its
+  **~4.36 MB** (`VirtualSize 0x45a928`) in memory for the lifetime of the boot. This removes
+  the IPI-level page-fault race on the `s_clamp` write and prevents memory pressure from
+  trimming the page and silently restoring the on-disk `0x40000` clamp.
+- **Pending verification (not yet done on this build):**
+  - same-round native LZ4 control on the latency workload;
+  - browser test with 150+ tabs (300-tab cap) on this hardened build;
+  - hour-level soaks (PatchGuard, `0xA`/`0xD1`/`0x12B`, slot exhaustion);
+  - device ACL test from a non-SYSTEM/non-Administrator account;
+  - crafted `28 B5 2F FD`-prefixed raw LZ4 page test for the magic-collision fallback;
+  - high-core-count (more than 32 logical CPUs / multi-NUMA) and Chinese-locale install script
+    / testsigning detection tests;
+  - page-by-page confirmation (e.g. WinDbg) that the `fb_calls` LZ4-fallback decompressions
+    seen growing under memory-pressure workloads are all pre-load legacy LZ4 pages; the
+    disassembly shows no unhooked format-0 LZ4 compression call site, but this has not yet
+    been proven from page contents.
 - Long-running stability is not guaranteed. Test VM only. No warranty.
