@@ -15,8 +15,14 @@
  *        RtlLz4HCCompressDictPrefix            -> ZcCompressHCP  (format-0 compress, HC + dict prefix)
  *        RtlLz4Decompress                      -> ZcDecompress0  (format-0 decompress)
  *        RtlLz4DecompressDictPrefix            -> ZcDecompressP  (format-0 decompress, dict prefix)
- *      Pages compressed before the driver was loaded are read back through the original LZ4
- *      functions (g_orig_dec0 / g_orig_decP, taken from the scanned call targets - fb_calls).
+ *      Pages compressed before the driver was loaded (and any LZ4 pages written while only
+ *      decompression hooks are active) are read back through the original LZ4 functions
+ *      (g_orig_dec0 / g_orig_decP - fb_calls).  Hooks are installed decompression-first;
+ *      compression hooks are installed only if BOTH decompression hooks succeeded, and on
+ *      compression failure installed compression hooks are rolled back while decompression
+ *      hooks stay installed (Store already holding zstd pages stays readable).
+ *      Once ANY hook has been written DriverEntry returns STATUS_SUCCESS and stays resident
+ *      with PAGE locked (DriverUnload = NULL).
  *      All zstd contexts are static (ZSTD_initStaticCCtx/DCtx, NonPagedPoolNx) and are handed
  *      out through a lock-free slot bitmap: no pool allocation on the compress/decompress path.
  *   2. Compressed-store size limits (HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters):
@@ -664,6 +670,8 @@ static PVOID zp_lock_page(void)
     if (h) g_page_lock = h;
     return h;
 }
+/* Only called on failure exits where NO hook was ever written (g_any_hook_written == 0).
+ * Once resident, PAGE stays locked because r_clamp (RVA 0xA4565C) is inside PAGE. */
 static void zp_unlock_page(void)
 {
     if (g_page_lock) { MmUnlockPagableImageSection(g_page_lock); g_page_lock = NULL; }
@@ -695,17 +703,76 @@ static int zp_check_rsds(void)
     return 0;
 }
 
-static int patch_call(ULONG rva, ULONG expect_rva, void *target)
+/* Tracked codec call hooks.  Fixed index order is used by p= in BootStatus and matches
+ * user-facing hook numbering #1..#6:
+ *   [0] sf  (#1 ZcCompress0)   [1] sc (#2 ZcCompressP)  [2] sd (#3 ZcDecompress0)
+ *   [3] sq  (#4 ZcDecompressP) [4] sh (#5 ZcCompressHC) [5] shp (#6 ZcCompressHCP)
+ * p= prints six characters in the order sf, sc, sd, sq, sh, shp: p=111111 all six active,
+ * p=001100 only the two decompression hooks active. */
+typedef struct {
+    ULONG rva;
+    ULONG expect_rva;
+    ULONG cave_off;
+    UCHAR orig5[5];
+    int orig_saved;
+    volatile LONG active;        /* 1 iff our hook is currently installed and verified */
+} ZP_CALL_HOOK;
+
+static ZP_CALL_HOOK g_hk[6];
+static volatile LONG g_any_hook_written = 0;  /* set on first verified hook write; never cleared */
+static UCHAR g_ts_orig5[5];
+static int g_ts_orig_saved = 0;
+
+/* Restore a single patched call site to its exact original 5 bytes (verified). */
+static int zp_restore_hook(int idx)
 {
-    UCHAR *site = g_nt + rva;
+    ZP_CALL_HOOK *h = &g_hk[idx];
+    if (!h->orig_saved) { h->active = 0; return 1; }
+    if (memcmp(g_nt + h->rva, h->orig5, 5) != 0) wp_write(g_nt + h->rva, h->orig5, 5);
+    if (memcmp(g_nt + h->rva, h->orig5, 5) == 0) { h->active = 0; return 1; }
+    /* Still differs from original; active reflects whether our hook target is still present. */
+    h->active = (*(volatile LONG *)(g_nt + h->rva + 1) != *(const LONG *)(h->orig5 + 1)) ? 1 : 0;
+    return 0;
+}
+
+/* Install one call site (4-byte rel32 rewrite on an E8 call) and verify read-back.
+ * On any write/read-back failure, attempts to restore original bytes and leaves active=0. */
+static int zp_patch_hook(int idx, void *target)
+{
+    ZP_CALL_HOOK *h = &g_hk[idx];
+    UCHAR *site = g_nt + h->rva;
     LONG old, nw;
-    if (!MmIsAddressValid(site)) return 0;
-    if (site[0] != 0xE8) return 0;
+    h->active = 0;
+    if (!MmIsAddressValid(site) || site[0] != 0xE8) return 0;
     old = *(LONG *)(site + 1);
-    if ((ULONG64)(site + 5 + old) != (ULONG64)(g_nt + expect_rva)) return -1;
+    if ((ULONG64)(site + 5 + old) != (ULONG64)(g_nt + h->expect_rva)) return 0;
+    memcpy(h->orig5, site, 5);
+    h->orig_saved = 1;
     nw = (LONG)((ULONG64)target - (ULONG64)(site + 5));
-    if (!wp_write(site + 1, &nw, 4)) return 0;
-    return (*(volatile LONG *)(site + 1) == nw) ? 1 : 0;
+    if (!wp_write(site + 1, &nw, 4) || *(volatile LONG *)(site + 1) != nw || site[0] != 0xE8) {
+        zp_restore_hook(idx);
+        return 0;
+    }
+    h->active = 1;
+    g_any_hook_written = 1;      /* a hook now exists in ntoskrnl: DriverEntry must stay resident */
+    return 1;
+}
+
+/* Roll back ONLY compression hooks (sf, sc, sh, shp = indices 0, 1, 4, 5); decompression hooks
+ * (sd, sq = indices 2, 3) are deliberately kept installed so Store pages that were already
+ * compressed with zstd before the rollback remain decodable, while new pages are native LZ4
+ * (decoded through ZcDecompress0/P's LZ4 fallback).  Returns 1 iff all touched compression sites
+ * are verified byte-for-byte back to original. */
+static int zp_rollback_comp_keep_dec(void)
+{
+    static const int comp_idx[4] = { 0, 1, 4, 5 };
+    int k, ok = 1;
+    for (k = 0; k < 4; k++) {
+        int i = comp_idx[k];
+        if (g_hk[i].orig_saved && !zp_restore_hook(i)) ok = 0;
+        if (g_hk[i].orig_saved && memcmp(g_nt + g_hk[i].rva, g_hk[i].orig5, 5) != 0) ok = 0;
+    }
+    return ok;
 }
 
 /* ---------- bounded scanners (PE .text only, page-validity guarded) ---------- */
@@ -1109,6 +1176,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
 
         if (!(ff && fc && fd && fq && fhc && fhcp && sf && sc && sh && shp && sd && sq)) { zp_unlock_page(); sa(" ABORT_SIG"); write_status(); return STATUS_UNSUCCESSFUL; }
         if (!cave || !r_ts || !cave_ts || (cave_ts < cave + 96 && cave_ts + 96 > cave)) { zp_unlock_page(); sa(" ABORT_CAVE"); write_status(); return STATUS_UNSUCCESSFUL; }
+        /* Section residency facts verified on baseline ntoskrnl:
+         * r_clamp=0xA4565C is inside PAGE [0x704000, 0xB5E928); r_chk=0x3E7E1C, r_vspf=0x4F6B88
+         * and r_ts=0x2BA760 are inside non-pageable .text [0x200000, 0x70380D). */
+        if (r_clamp && !(r_clamp >= g_page_start && r_clamp < g_page_end)) ok_dec = 0;
+        if (r_chk && !(r_chk >= g_text_start && r_chk < g_text_end)) ok_dec = 0;
+        if (r_vspf && !(r_vspf >= g_text_start && r_vspf < g_text_end)) ok_dec = 0;
+        if (r_ts && !(r_ts >= g_text_start && r_ts < g_text_end)) ok_dec = 0;
         if (!r_clamp || !r_chk || !r_vspf || !ok_dec) { zp_unlock_page(); sa(" ABORT_DEC"); write_status(); return STATUS_UNSUCCESSFUL; }
         if (!smp) { zp_unlock_page(); sa(" ABORT_SMP"); write_status(); return STATUS_UNSUCCESSFUL; }
     }
@@ -1117,66 +1191,156 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     if (!zp_init_ctx()) { zp_unlock_page(); sa(" ABORT_CTX"); write_status(); return STATUS_INSUFFICIENT_RESOURCES; }
     sa(" csz="); shex((ULONG64)g_cctx_size); sa(" dsz="); shex((ULONG64)g_dctx_size); sa(" n="); snum(g_n_cctx); sa(" nd="); snum(g_n_dctx);
 
-    /* ---- phase B: apply patches (all through the SMP-safe wp_write) ---- */
+    /* ---- phase B: apply patches (all writes via MDL-backed wp_write) ----
+       Residency rules:
+       - Patch decompression hooks (sd, sq) FIRST, before any compression hook.
+       - Never install compression hooks unless BOTH decompression hooks are active.
+       - On compression hook failure, stop installing further compression hooks, roll back
+         already-installed compression hooks to LZ4 and KEEP decompression hooks active.
+       - As soon as ANY hook has been written (g_any_hook_written == 1) DriverEntry MUST
+         return STATUS_SUCCESS so this driver image and its caves remain resident;
+         zp_unlock_page() is never called on such paths (PAGE stays locked while resident).
+       - Only paths that never wrote any hook may return failure. */
     g_orig_dec0 = (orig_dec0_t)(g_nt + fd);
     g_orig_decP = (orig_decP_t)(g_nt + fq);
+    g_hk[0].rva = sf; g_hk[0].expect_rva = ff;  g_hk[0].cave_off = 0;    /* #1 sf  ZcCompress0 */
+    g_hk[1].rva = sc; g_hk[1].expect_rva = fc;  g_hk[1].cave_off = 16;   /* #2 sc  ZcCompressP */
+    g_hk[2].rva = sd; g_hk[2].expect_rva = fd;  g_hk[2].cave_off = 32;   /* #3 sd  ZcDecompress0 */
+    g_hk[3].rva = sq; g_hk[3].expect_rva = fq;  g_hk[3].cave_off = 48;   /* #4 sq  ZcDecompressP */
+    g_hk[4].rva = sh; g_hk[4].expect_rva = fhc; g_hk[4].cave_off = 64;   /* #5 sh  ZcCompressHC */
+    g_hk[5].rva = shp; g_hk[5].expect_rva = fhcp; g_hk[5].cave_off = 80; /* #6 shp ZcCompressHCP */
+
+    /* Codec cave thunks are data only until a call site jumps to them. */
     {
         UCHAR tbuf[96];
         memset(tbuf, 0xCC, sizeof(tbuf));
-        put_abs_jmp(tbuf + 0, (ULONG64)&ZcCompress0);    /* LZ4_compress_fast_extState_fastReset */
-        put_abs_jmp(tbuf + 16, (ULONG64)&ZcCompressP);   /* RtlLz4CompressDictPrefix */
-        put_abs_jmp(tbuf + 32, (ULONG64)&ZcDecompress0); /* RtlLz4Decompress */
-        put_abs_jmp(tbuf + 48, (ULONG64)&ZcDecompressP); /* RtlLz4DecompressDictPrefix */
-        put_abs_jmp(tbuf + 64, (ULONG64)&ZcCompressHC);  /* RtlLz4HCCompress */
-        put_abs_jmp(tbuf + 80, (ULONG64)&ZcCompressHCP); /* RtlLz4HCCompressDictPrefix */
-        wp_write(cave, tbuf, sizeof(tbuf));
-    }
-    {
-        int r1 = patch_call(sf, ff, cave + 0);
-        int r2 = patch_call(sc, fc, cave + 16);
-        int r3 = patch_call(sd, fd, cave + 32);
-        int r4 = patch_call(sq, fq, cave + 48);
-        int r5 = patch_call(sh, fhc, cave + 64);
-        int r6 = patch_call(shp, fhcp, cave + 80);
-        sa(" p="); snum(r1); snum(r2); snum(r3); snum(r4); snum(r5); snum(r6);
-        if (r1 != 1 || r2 != 1 || r3 != 1 || r4 != 1 || r5 != 1 || r6 != 1) { zp_unlock_page(); sa(" FAIL_PATCH"); write_status(); return STATUS_UNSUCCESSFUL; }
+        put_abs_jmp(tbuf + 0, (ULONG64)&ZcCompress0);
+        put_abs_jmp(tbuf + 16, (ULONG64)&ZcCompressP);
+        put_abs_jmp(tbuf + 32, (ULONG64)&ZcDecompress0);
+        put_abs_jmp(tbuf + 48, (ULONG64)&ZcDecompressP);
+        put_abs_jmp(tbuf + 64, (ULONG64)&ZcCompressHC);
+        put_abs_jmp(tbuf + 80, (ULONG64)&ZcCompressHCP);
+        if (!wp_write(cave, tbuf, sizeof(tbuf))) {
+            /* Still zero hooks written anywhere. */
+            zp_unlock_page(); sa(" FAIL_CAVE"); write_status(); return STATUS_UNSUCCESSFUL;
+        }
     }
 
-    /* ---- trim-skip trampoline (process WS of Memory Compression only) ----
-       Flags3 in [m+0x1FC] = EPROCESS Flags3 (0x40000000 = MC); WorkingSetType = [m+0xB8] & 0xF.
-       g_trim_skip: 0 = orig, 1 = return 0 (skips trim + WSM aging), 2 = clear 0x385 trim bits
-       (keep 0x7A aging/access-bit flags) and tail-jump to orig.  Runtime flag read from the
-       trampoline, so ts0/ts1/ts2 never rewrite .text. */
+    {
+        int r_sd, r_sq, comp_failed = 0, rb_state = 0;
+        int normal_mode = 0;
+        /* 1) Decompression hooks first (sd #3 and sq #4). */
+        r_sd = zp_patch_hook(2, cave + 32);
+        r_sq = zp_patch_hook(3, cave + 48);
+
+        /* 2) Compression hooks ONLY if both decompression hooks succeeded. */
+        if (r_sd == 1 && r_sq == 1) {
+            static const int comp_order[4] = { 0, 1, 4, 5 };   /* sf (#1), sc (#2), sh (#5), shp (#6) */
+            int k;
+            for (k = 0; k < 4; k++) {
+                int i = comp_order[k];
+                if (!zp_patch_hook(i, cave + g_hk[i].cave_off)) { comp_failed = 1; break; }
+            }
+            if (comp_failed) {
+                int rb_ok;
+                g_trim_skip = 0;
+                rb_ok = zp_rollback_comp_keep_dec();
+                rb_state = rb_ok ? 1 : 2;   /* 1 = comp rolled back clean & dec kept; 2 = restore verify error */
+            } else {
+                normal_mode = 1;
+            }
+        } else {
+            /* Dec hooks not both active: compression hooks are never installed. */
+            g_trim_skip = 0;
+        }
+
+        /* 3) Trim-skip trampoline only in full normal zstd mode (g_trim_skip defaults to 0). */
+        if (normal_mode) {
 #ifndef ZP_NO_TRIMSKIP
-    {
-        UCHAR s4[96];
-        int q = zp_build_ts_tramp(s4, (ULONG64)&g_trim_skip, (ULONG64)(g_nt + r_ts + 5));
-        if (!q || q > (int)sizeof(s4)) { zp_unlock_page(); sa(" FAIL_TS"); write_status(); return STATUS_UNSUCCESSFUL; }
-        wp_write(cave_ts, s4, (SIZE_T)q);
-        g_ts_rva = r_ts; g_ts_cave = cave_ts;
-        {
-            UCHAR j4[5]; LONG rel = (LONG)((ULONG64)cave_ts - (ULONG64)(g_nt + r_ts + 5));
-            j4[0] = 0xE9; memcpy(j4 + 1, &rel, 4);
-            wp_write(g_nt + r_ts, j4, 5);
-        }
-    }
+            UCHAR s4[96];
+            int q = zp_build_ts_tramp(s4, (ULONG64)&g_trim_skip, (ULONG64)(g_nt + r_ts + 5));
+            if (q > 0 && q <= (int)sizeof(s4) && wp_write(cave_ts, s4, (SIZE_T)q)) {
+                UCHAR j4[5];
+                LONG rel = (LONG)((ULONG64)cave_ts - (ULONG64)(g_nt + r_ts + 5));
+                memcpy(g_ts_orig5, g_nt + r_ts, 5);
+                g_ts_orig_saved = 1;
+                j4[0] = 0xE9; memcpy(j4 + 1, &rel, 4);
+                if (wp_write(g_nt + r_ts, j4, 5) && g_nt[r_ts] == 0xE9 && *(volatile LONG *)(g_nt + r_ts + 1) == rel) {
+                    g_ts_rva = r_ts; g_ts_cave = cave_ts;
+                    g_any_hook_written = 1;
+                } else {
+                    if (memcmp(g_nt + r_ts, g_ts_orig5, 5) != 0) wp_write(g_nt + r_ts, g_ts_orig5, 5);
+                    g_ts_orig_saved = 0; g_ts_rva = 0; g_ts_cave = NULL; g_trim_skip = 0;
+                }
+            } else {
+                g_trim_skip = 0;
+            }
 #endif
-
-    /* ---- store size patches ---- */
-    {
-        ULONG nv = g_store_cap_mb * 8; if (nv > 0x0FFFFFFF) nv = 0x0FFFFFFF;   /* count clamp = StoreCapMB * 8 regions */
-        g_ks_old = *(ULONG *)(smp + 0x8B4);
-        *(ULONG *)(smp + 0x8B4) = g_store_cap_mb;
-        wp_write(g_nt + r_clamp + 1, &nv, 4);
-        g_rva_ks_clamp = r_clamp;
-        nv -= 1;
-        wp_write(g_nt + r_chk + 3, &nv, 4);
-        g_rva_ks_chk = r_chk;
-        {
-            UCHAR nv7[7] = { 0xB8, (UCHAR)(g_vspf_cap_pages), (UCHAR)(g_vspf_cap_pages >> 8), (UCHAR)(g_vspf_cap_pages >> 16), (UCHAR)(g_vspf_cap_pages >> 24), 0x90, 0x90 };
-            wp_write(g_nt + r_vspf, nv7, 7);
-            g_rva_vspf = r_vspf;
         }
+
+        /* 4) Store capacity patches (r_clamp in locked PAGE; r_chk / r_vspf in .text).
+              Back up original bytes and roll them back if any write fails verification. */
+        {
+            ULONG nv = g_store_cap_mb * 8;
+            UCHAR orig_clamp[4], orig_chk[4], orig_vspf[7], nv7[7];
+            int c1 = 0, c2 = 0, c3 = 0, smp_w = 0, cap_fail = 0;
+            if (nv > 0x0FFFFFFF) nv = 0x0FFFFFFF;
+            memcpy(orig_clamp, g_nt + r_clamp + 1, 4);
+            memcpy(orig_chk, g_nt + r_chk + 3, 4);
+            memcpy(orig_vspf, g_nt + r_vspf, 7);
+            g_ks_old = *(ULONG *)(smp + 0x8B4);
+
+            nv7[0] = 0xB8;
+            nv7[1] = (UCHAR)(g_vspf_cap_pages);
+            nv7[2] = (UCHAR)(g_vspf_cap_pages >> 8);
+            nv7[3] = (UCHAR)(g_vspf_cap_pages >> 16);
+            nv7[4] = (UCHAR)(g_vspf_cap_pages >> 24);
+            nv7[5] = 0x90; nv7[6] = 0x90;
+
+            if (wp_write(g_nt + r_clamp + 1, &nv, 4) && *(volatile ULONG *)(g_nt + r_clamp + 1) == nv) {
+                c1 = 1; g_rva_ks_clamp = r_clamp;
+            } else cap_fail = 1;
+
+            { ULONG nv_chk = nv - 1;
+              if (wp_write(g_nt + r_chk + 3, &nv_chk, 4) && *(volatile ULONG *)(g_nt + r_chk + 3) == nv_chk) {
+                  c2 = 1; g_rva_ks_chk = r_chk;
+              } else cap_fail = 1; }
+
+            if (wp_write(g_nt + r_vspf, nv7, 7) && memcmp(g_nt + r_vspf, nv7, 7) == 0) {
+                c3 = 1; g_rva_vspf = r_vspf;
+            } else cap_fail = 1;
+
+            *(ULONG *)(smp + 0x8B4) = g_store_cap_mb;
+            smp_w = 1;
+            if (*(volatile ULONG *)(smp + 0x8B4) != g_store_cap_mb) cap_fail = 1;
+
+            if (cap_fail) {
+                /* Restore all four store-size sites back to their saved originals. */
+                if (smp_w) *(ULONG *)(smp + 0x8B4) = g_ks_old;
+                if (c3 || memcmp(g_nt + r_vspf, orig_vspf, 7) != 0) wp_write(g_nt + r_vspf, orig_vspf, 7);
+                if (c2 || memcmp(g_nt + r_chk + 3, orig_chk, 4) != 0) wp_write(g_nt + r_chk + 3, orig_chk, 4);
+                if (c1 || memcmp(g_nt + r_clamp + 1, orig_clamp, 4) != 0) wp_write(g_nt + r_clamp + 1, orig_clamp, 4);
+                g_rva_ks_clamp = 0; g_rva_ks_chk = 0; g_rva_vspf = 0;
+                if (rb_state == 0) rb_state = 3;   /* 3 = store size patches rolled back */
+            }
+        }
+
+        /* 5) Residency gate: zero hooks ever written -> safe to fail and unlock PAGE.
+              Any hook ever written (even if since rolled back) -> stay resident with SUCCESS. */
+        if (!g_any_hook_written) {
+            zp_unlock_page();
+            sa(" mode=dec_partial rb="); snum(rb_state);
+            sa(" FAIL_PATCH"); write_status();
+            return STATUS_UNSUCCESSFUL;
+        }
+
+        sa(" p=");
+        { int i; for (i = 0; i < 6; i++) snum(g_hk[i].active ? 1 : 0); }
+        sa(" mode=");
+        if (normal_mode) sa("zstd");
+        else if (comp_failed) sa("comp_rb");
+        else sa("dec_partial");
+        sa(" rb="); snum(rb_state);
     }
     sa(" ks="); snum((g_rva_ks_clamp ? 1 : 0) + (g_rva_ks_chk ? 1 : 0) + (g_rva_vspf ? 1 : 0) + ((g_ts_rva && g_ts_cave) ? 1 : 0));
     sa(" mb="); shex(g_store_cap_mb); sa(" vp="); shex(g_vspf_cap_pages);
@@ -1184,7 +1348,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     sa(" DONE");
     write_status();
 
-    /* ---- control device (SYSTEM / Administrators only) ---- */
+    /* ---- control device (SYSTEM / Administrators only, FILE_DEVICE_SECURE_OPEN) ---- */
     {
         UNICODE_STRING dn, sl;
         NTSTATUS ds, ls;
