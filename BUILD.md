@@ -83,8 +83,10 @@ The driver is unsigned source. To load it on a test machine:
        reg query HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc /v BootStatus
        zstdctl.exe C:\zstdctl.txt && type C:\zstdctl.txt
 
-   `BootStatus` is `ntbase=... rsds=ok f=<sf>/<sc>/<sd>/<sq> ... p=1111 ... DONE` when the
-   kernel passed the RSDS build check, all four codec call sites were found and patched
-   (`p=1111`), and the store-size / trim-skip patches were applied. Any failure stops before
-   patching and ends with an explicit token (`RSDS_MISMATCH`, `ABORT_PAGELOCK`, `ABORT_SIG`,
-   `ABORT_CAVE`, `ABORT_DEC`, `ABORT_SMP`, `ABORT_CTX`, `FAIL_PATCH`).
+   `BootStatus` is `ntbase=... rsds=ok lk=1 f=<sf>/<sc>/<sd>/<sq> ... p=111111 ... DONE`
+   when the kernel passed the RSDS build check, the `PAGE` section was locked, all six
+   format-0 codec call sites were found and patched (`p=111111`: fast, dict-fast,
+   decompress, dict-decompress, HC, HC+dict), and the store-size / trim-skip patches were
+   applied. Any failure stops before patching and ends with an explicit token
+   (`RSDS_MISMATCH`, `ABORT_PAGELOCK`, `ABORT_SIG`, `ABORT_CAVE`, `ABORT_DEC`, `ABORT_SMP`,
+   `ABORT_CTX`, `FAIL_PATCH`).

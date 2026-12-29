@@ -11,6 +11,8 @@
  *   1. Store Manager format-0 (LZ4) codec call sites -> zstd 1.6.0 level 1 wrappers:
  *        LZ4_compress_fast_extState_fastReset  -> ZcCompress0    (format-0 compress)
  *        RtlLz4CompressDictPrefix              -> ZcCompressP    (format-0 compress, dict prefix)
+ *        RtlLz4HCCompress                      -> ZcCompressHC   (format-0 compress, HC)
+ *        RtlLz4HCCompressDictPrefix            -> ZcCompressHCP  (format-0 compress, HC + dict prefix)
  *        RtlLz4Decompress                      -> ZcDecompress0  (format-0 decompress)
  *        RtlLz4DecompressDictPrefix            -> ZcDecompressP  (format-0 decompress, dict prefix)
  *      Pages compressed before the driver was loaded are read back through the original LZ4
@@ -45,6 +47,7 @@ NTKERNELAPI NTSTATUS ObSetSecurityObjectByPointer(PVOID Object, SECURITY_INFORMA
 NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG SystemInformationClass, PVOID SystemInformation, ULONG SystemInformationLength, PULONG ReturnLength);
 
 #define ZP_LEVEL 1
+#define ZP_HC_LEVEL 1   /* HC wrappers use level 1 for now; separate wrappers allow later tuning */
 #define ZP_SLOTS_MAX 64
 #define ZP_SLOTS_MIN 16
 #define ZP_TAG ((ULONG)0x5A535444)   /* 'ZSTD' */
@@ -224,6 +227,7 @@ fail:
 
 /* ---------- format-0 (LZ4) hooks: zstd for new pages, original LZ4 for old pages ---------- */
 static volatile LONG64 g_c_calls, g_c_bytes, g_c_err, g_pc_calls, g_fb_calls, g_fb_err;
+static volatile LONG64 g_hc_calls = 0, g_hc_dict_calls = 0, g_hc_err = 0;
 static volatile LONG64 g_d_calls, g_d_bytes, g_d_err, g_d_slot_miss, g_d_last_zerr, g_d_last_srcsize, g_d_last_src8, g_d_last_flags;
 
 static ULONG64 src8(const UCHAR *p, ULONG n) { ULONG64 v = 0; int i; for (i = 0; i < 8 && i < (int)n; i++) v |= ((ULONG64)p[i]) << (8 * i); return v; }
@@ -261,6 +265,46 @@ static NTSTATUS ZcCompressP(void *state, const UCHAR *prefix, const UCHAR *src, 
     r = ZSTD_compress2(g_cctx[idx], dst, cap, src, 4096);
     c_release(idx);
     if (ZSTD_isError(r)) { InterlockedIncrement64(&g_c_err); return 0xC0000023; }
+    InterlockedAdd64(&g_c_bytes, (LONG64)r);
+    if (pFinal) *pFinal = (ULONG)r;
+    return 0;
+}
+
+/* RtlLz4HCCompress(state, src, unused_r8, dst, dstCap, *pFinal, level) -> NTSTATUS.
+ * RtlLz4HCCompressDictPrefix(state, dictCtx, src, unused_r9, dst, dstCap, *pFinal, level) -> NTSTATUS.
+ * The HC wrappers are independent so their level can be tuned separately later; both use
+ * the same preallocated level-1 zstd CCtx pool for now.  The original wrappers return 0 on
+ * success and write *pFinal, or 0xC0000023 on failure without touching *pFinal. */
+static LONG ZcCompressHC(void *state, const UCHAR *src, void *unused_r8,
+                         UCHAR *dst, ULONG dstCap, ULONG *pFinal, ULONG level)
+{
+    int idx; size_t r; ULONG cap = dstCap;
+    UNREFERENCED_PARAMETER(state); UNREFERENCED_PARAMETER(unused_r8); UNREFERENCED_PARAMETER(level);
+    InterlockedIncrement64(&g_hc_calls);
+    InterlockedIncrement64(&g_c_calls);
+    if (cap > 0xF90) cap = 0xF90;
+    idx = c_acquire();
+    if (idx < 0) { InterlockedIncrement64(&g_hc_err); InterlockedIncrement64(&g_c_err); return 0xC0000023; }
+    r = ZSTD_compress2(g_cctx[idx], dst, cap, src, 4096);
+    c_release(idx);
+    if (ZSTD_isError(r)) { InterlockedIncrement64(&g_hc_err); InterlockedIncrement64(&g_c_err); return 0xC0000023; }
+    InterlockedAdd64(&g_c_bytes, (LONG64)r);
+    if (pFinal) *pFinal = (ULONG)r;
+    return 0;
+}
+static LONG ZcCompressHCP(void *state, void *dictCtx, const UCHAR *src, void *unused_r9,
+                          UCHAR *dst, ULONG dstCap, ULONG *pFinal, ULONG level)
+{
+    int idx; size_t r; ULONG cap = dstCap;
+    UNREFERENCED_PARAMETER(state); UNREFERENCED_PARAMETER(dictCtx); UNREFERENCED_PARAMETER(unused_r9); UNREFERENCED_PARAMETER(level);
+    InterlockedIncrement64(&g_hc_dict_calls);
+    InterlockedIncrement64(&g_c_calls);
+    if (cap > 0xF90) cap = 0xF90;
+    idx = c_acquire();
+    if (idx < 0) { InterlockedIncrement64(&g_hc_err); InterlockedIncrement64(&g_c_err); return 0xC0000023; }
+    r = ZSTD_compress2(g_cctx[idx], dst, cap, src, 4096);
+    c_release(idx);
+    if (ZSTD_isError(r)) { InterlockedIncrement64(&g_hc_err); InterlockedIncrement64(&g_c_err); return 0xC0000023; }
     InterlockedAdd64(&g_c_bytes, (LONG64)r);
     if (pFinal) *pFinal = (ULONG)r;
     return 0;
@@ -613,6 +657,7 @@ typedef struct {
     ULONG64 pc_calls, fb_calls, fb_err, last_zerr, last_srcsize, last_src8, last_flags;
     ULONG64 ks_old, ks_now, ks_clamp, ks_chk, ks4, trim_skip;
     ULONG64 ws_pid, ws_old_min, ws_old_max, ws_flags_old, d_slot_miss;
+    ULONG64 hc_calls, hc_dict_calls, hc_err;
 } ZP_STATS;
 #define ZP_IOCTL_GET_STATS 0x222000
 #define ZP_IOCTL_SET_MINWS 0x22200C
@@ -662,6 +707,7 @@ static NTSTATUS zp_dispatch(PDEVICE_OBJECT dev, PIRP irp)
         s->c_calls = (ULONG64)g_c_calls; s->c_bytes = (ULONG64)g_c_bytes; s->c_err = (ULONG64)g_c_err;
         s->d_calls = (ULONG64)g_d_calls; s->d_bytes = (ULONG64)g_d_bytes; s->d_err = (ULONG64)g_d_err;
         s->d_slot_miss = (ULONG64)g_d_slot_miss;
+        s->hc_calls = (ULONG64)g_hc_calls; s->hc_dict_calls = (ULONG64)g_hc_dict_calls; s->hc_err = (ULONG64)g_hc_err;
         s->level = ZP_LEVEL; s->ntbase = (ULONG64)g_nt;
         s->pc_calls = (ULONG64)g_pc_calls; s->fb_calls = (ULONG64)g_fb_calls; s->fb_err = (ULONG64)g_fb_err;
         s->last_zerr = (ULONG64)g_d_last_zerr; s->last_srcsize = (ULONG64)g_d_last_srcsize; s->last_src8 = (ULONG64)g_d_last_src8; s->last_flags = (ULONG64)g_d_last_flags;
@@ -760,6 +806,7 @@ static VOID zp_read_params(VOID) {
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     ULONG ff = 0, fc = 0, fd = 0, fq = 0, sf = 0, sc = 0, sd = 0, sq = 0;
+    ULONG fhc = 0, fhcp = 0, sh = 0, shp = 0;
     ULONG r_ts = 0, r_clamp = 0, r_chk = 0, r_vspf = 0;
     UCHAR *cave = NULL, *cave_ts = NULL;
     UCHAR *psp = NULL, *smp = NULL;
@@ -791,9 +838,16 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         static const UCHAR pre_dec[] = {0x48,0x89,0x44,0x24,0x20};
         static const UCHAR pre_dictc[] = {0x48,0x89,0x6c,0x24,0x20};
         static const UCHAR pre_dictd[] = {0x48,0x89,0x44,0x24,0x30};
+        /* HC wrapper bodies and the unique instruction prefixes immediately before their call sites */
+        static const UCHAR p_hc[] = {0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xec,0x30,0x48,0x8b,0xda,0x49,0x8b,0xf1,0x8b,0x54,0x24,0x70,0x48,0x8b,0xf9};
+        static const UCHAR p_hcp[] = {0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xec,0x30,0x8b,0x82,0x40,0x00,0x04,0x00,0x49,0x8b,0xf8,0x48,0x03,0x82,0x38,0x00,0x04,0x00};
+        static const UCHAR pre_hc[] = {0x48,0x89,0x44,0x24,0x28,0x44,0x89,0x4c,0x24,0x20,0x4c,0x8b,0xcd};
+        static const UCHAR pre_hcp[] = {0x45,0x89,0x4b,0xb0,0x4d,0x89,0x43,0xa8,0x4c,0x8b,0xc6};
         sf = find_site(p_fast, sizeof(p_fast), pre_fast, sizeof(pre_fast), &ff);
         sc = find_site(p_dictc, sizeof(p_dictc), pre_dictc, sizeof(pre_dictc), &fc);
         sq = find_site(p_dictd, sizeof(p_dictd), pre_dictd, sizeof(pre_dictd), &fq);
+        sh = find_site(p_hc, sizeof(p_hc), pre_hc, sizeof(pre_hc), &fhc);
+        shp = find_site(p_hcp, sizeof(p_hcp), pre_hcp, sizeof(pre_hcp), &fhcp);
         /* the non-prefix LZ4 decompress call sits 12 bytes after the dict-prefix call: jmp +0x0a; mov [rsp+20h],rax; call */
         if (sq) {
             UCHAR *q = g_nt + sq;
@@ -805,7 +859,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         }
         sa(" f="); shex(sf); sa("/"); shex(sc); sa("/"); shex(sd); sa("/"); shex(sq);
 
-        cave = find_cave(64);
+        cave = find_cave(96);
         /* trim-skip site */
         {
             static const UCHAR s_trim[] = {0x48,0x89,0x5c,0x24,0x10,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x83,0xec,0x40,0x8b,0x99,0xb8,0x00,0x00,0x00};
@@ -838,7 +892,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         psp = *(UCHAR **)(g_nt + 0xFC7EE0);
         smp = psp ? *(UCHAR **)(psp + 0x18) : NULL;
 
-        if (!(ff && fc && fd && fq && sf && sc && sd && sq)) { zp_unlock_page(); sa(" ABORT_SIG"); write_status(); return STATUS_UNSUCCESSFUL; }
+        if (!(ff && fc && fd && fq && fhc && fhcp && sf && sc && sh && shp && sd && sq)) { zp_unlock_page(); sa(" ABORT_SIG"); write_status(); return STATUS_UNSUCCESSFUL; }
         if (!cave || !r_ts || !cave_ts) { zp_unlock_page(); sa(" ABORT_CAVE"); write_status(); return STATUS_UNSUCCESSFUL; }
         if (!r_clamp || !r_chk || !r_vspf || !ok_dec) { zp_unlock_page(); sa(" ABORT_DEC"); write_status(); return STATUS_UNSUCCESSFUL; }
         if (!smp) { zp_unlock_page(); sa(" ABORT_SMP"); write_status(); return STATUS_UNSUCCESSFUL; }
@@ -852,12 +906,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     g_orig_dec0 = (orig_dec0_t)(g_nt + fd);
     g_orig_decP = (orig_decP_t)(g_nt + fq);
     {
-        UCHAR tbuf[64];
+        UCHAR tbuf[96];
         memset(tbuf, 0xCC, sizeof(tbuf));
         put_abs_jmp(tbuf + 0, (ULONG64)&ZcCompress0);    /* LZ4_compress_fast_extState_fastReset */
         put_abs_jmp(tbuf + 16, (ULONG64)&ZcCompressP);   /* RtlLz4CompressDictPrefix */
         put_abs_jmp(tbuf + 32, (ULONG64)&ZcDecompress0); /* RtlLz4Decompress */
         put_abs_jmp(tbuf + 48, (ULONG64)&ZcDecompressP); /* RtlLz4DecompressDictPrefix */
+        put_abs_jmp(tbuf + 64, (ULONG64)&ZcCompressHC);  /* RtlLz4HCCompress */
+        put_abs_jmp(tbuf + 80, (ULONG64)&ZcCompressHCP); /* RtlLz4HCCompressDictPrefix */
         wp_write(cave, tbuf, sizeof(tbuf));
     }
     {
@@ -865,8 +921,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         int r2 = patch_call(sc, fc, cave + 16);
         int r3 = patch_call(sd, fd, cave + 32);
         int r4 = patch_call(sq, fq, cave + 48);
-        sa(" p="); snum(r1); snum(r2); snum(r3); snum(r4);
-        if (r1 != 1 || r2 != 1 || r3 != 1 || r4 != 1) { zp_unlock_page(); sa(" FAIL_PATCH"); write_status(); return STATUS_UNSUCCESSFUL; }
+        int r5 = patch_call(sh, fhc, cave + 64);
+        int r6 = patch_call(shp, fhcp, cave + 80);
+        sa(" p="); snum(r1); snum(r2); snum(r3); snum(r4); snum(r5); snum(r6);
+        if (r1 != 1 || r2 != 1 || r3 != 1 || r4 != 1 || r5 != 1 || r6 != 1) { zp_unlock_page(); sa(" FAIL_PATCH"); write_status(); return STATUS_UNSUCCESSFUL; }
     }
 
     /* ---- keep the Memory Compression process WS from being trimmed/emptied ----
