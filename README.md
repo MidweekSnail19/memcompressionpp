@@ -23,7 +23,7 @@ the data-structure offsets and global pointers listed in the last row.
 | 1 | Store Manager format-0 codec call sites (6): `LZ4_compress_fast_extState_fastReset` (`sf`), `RtlLz4CompressDictPrefix` (`sc`), `RtlLz4Decompress` (`sd`), `RtlLz4DecompressDictPrefix` (`sq`), `RtlLz4HCCompress` (`sh`), `RtlLz4HCCompressDictPrefix` (`shp`) | all routed to zstd 1.6.0 level 1 (`ZcCompress0/P/HC/HCP`, `ZcDecompress0/P`). Both HC branches are intercepted; `SmGlobals+0x5DC` is left unchanged, so the kernel still selects HC but the requests go through zstd. Hooks are installed **decompression first** (`sd`, `sq`) and compression hooks (`sf`, `sc`, `sh`, `shp`) are installed **only if both decompression hooks succeeded**. Pages already in Store (and any pages written while only decompression hooks are active) are read through magic-based dispatch: zstd magic → zstd, otherwise original LZ4 (`g_orig_dec0`/`g_orig_decP`, `fb_calls`); a zstd-magic hit that fails zstd decode also falls back to LZ4 before returning `0xC00004E0`. A zstd decompressed length other than 4096 returns `0xC0000102`. |
 | 2 | `SmPartition +0x8B4`, the `SmpDirtyStoreCreate` clamp immediate, the `SmStStart` check immediate | compressed-store size limit ← `StoreCapMB` (registry, default 128 GB) |
 | 3 | `MiStoreExtendVirtualPagefile` | Virtual Store Paging File cap ← `VspfCapPages` (registry, default 16 GB) |
-| 4 | `MiTrimOrAgeWorkingSet` entry trampoline (optional; installed only in full `zstd` mode) | Filter: `WorkingSetType == 0` (`[m+0xB8] & 0xF`, process working set) AND Memory Compression process (`[m+0x1FC]` = `EPROCESS.Flags3 & 0x40000000`, where `m` is `MMSUPPORT_INSTANCE*` = `EPROCESS+0x400`). Three-state driver flag `g_trim_skip` (**default `0`**): `0` = tail-jump to original (native trim and aging); `1` (`ts1`) = **return 0 immediately, skipping BOTH trim and WSM-path aging** (plus `0x8`/`0x10` access-bit capture/reset and `MiAgeAweRegions`, while non-hook paths like `MiSelfTrim`/`MiForcedTrim` are unaffected); `2` (`ts2`) = **skip trim only, keep aging** — clear trim bits `r8d &= ~0x385` (clears `0x1` trim amount, `0x4` EmptyWS, `0x80` file-pages trim (`MiTrimWorkingSet` mode 4), `0x300` no-steal trim (`0x100`/`0x200`, mode 2), keeping `0x7A` = `0x2`/`0x8`/`0x10`/`0x20`/`0x40` aging and access-bit flags) and tail-jump to the original function so the kernel executes its own `MiAgeWorkingSet`, lock/unlock, attach/detach and epilogue (locks/attaches stay paired, return value is native). `zstdctl ts0`/`ts1`/`ts2` only writes `g_trim_skip`; `.text` is never rewritten at runtime. |
+| 4 | `MiTrimOrAgeWorkingSet` entry trampoline (optional; installed only in full `zstd` mode) | Filter: `WorkingSetType == 0` (`[m+0xB8] & 0xF`, process working set) AND Memory Compression process (`[m+0x1FC]` = `EPROCESS.Flags3 & 0x40000000`, where `m` is `MMSUPPORT_INSTANCE*` = `EPROCESS+0x400`). Two-state driver flag `g_trim_skip` (**default `0`**): `0` (`ts0`) = tail-jump to original (native trim and aging); `1` (`ts1`) = **return 0 immediately, skipping BOTH trim and WSM-path aging** (plus `0x8`/`0x10` access-bit capture/reset and `MiAgeAweRegions`, while non-hook paths like `MiSelfTrim`/`MiForcedTrim` are unaffected). `zstdctl ts0`/`ts1` only writes `g_trim_skip`; `.text` is never rewritten at runtime. (`ts2` / mode `2` was removed: its MC working set was not kept resident in the 5-run test.) |
 | — | data offsets tied to the RSDS-validated build: `PspSystemPartition` (`0xFC7EE0`), `SmPartition` (`+0x18`), its store size (`+0x8B4`), the `MiTrimOrAgeWorkingSet` site signature | validated by the RSDS check above |
 
 Compression uses statically allocated, non-paged (`NonPagedPoolNx`) zstd contexts created with
@@ -161,11 +161,12 @@ decompress), `fb_calls/fb_err` (LZ4 fallback reads), `slot_miss` (DCtx slot acqu
 `hc_calls/hc_dict_calls/hc_err` (HC / HC+dict wrapper calls and errors), `ks_*` (store-size
 patches), `ks4` (first byte at the trim site: `e9` = trampoline installed, `0` when trim hook not
 installed), `trim_skip` (**`0` = native pass-through (default)**, **`1` = skip trim AND WSM-path
-aging**, **`2` = skip trim only, keep aging**).
+aging**).
 
-Runtime toggles: `zstdctl ts0` / `ts1` / `ts2` (sets `g_trim_skip` to 0 / 1 / 2; `.text` is not
-rewritten). Values other than 0/1/2 are rejected by the driver (`STATUS_INVALID_PARAMETER`).
-`ts0/ts1/ts2` fail cleanly when the trim-skip trampoline is not installed (e.g. `LZ4Only` mode or
+Runtime toggles: `zstdctl ts0` / `ts1` (sets `g_trim_skip` to 0 / 1; `.text` is not
+rewritten). Values other than 0/1 are rejected by the driver (`STATUS_INVALID_PARAMETER`).
+`ts2` was removed (`zstdctl ts2` exits with code 2 and sends no IOCTL). `ts0`/`ts1` fail cleanly
+when the trim-skip trampoline is not installed (e.g. `LZ4Only` mode or
 `comp_rb` / `dec_partial` degraded modes), leaving `trim_skip` at `0`. `ws` and `wd <sec>` exist
 only in a driver built with `-DZP_DEBUG_IOCTLS`; the default build rejects them. `wt0/wt1` and
 `oc0/oc1` were removed.

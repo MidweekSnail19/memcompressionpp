@@ -37,16 +37,13 @@
  *       the RSDS-validated kernel build)
  *   3. trim-skip: MiTrimOrAgeWorkingSet entry trampoline, active only on process working
  *      sets (WorkingSetType [m+0xB8] & 0xF == 0) of the Memory Compression process
- *      (m = EPROCESS + 0x400 so [m+0x1FC] = EPROCESS Flags3 & 0x40000000).  The three-state
+ *      (m = EPROCESS + 0x400 so [m+0x1FC] = EPROCESS Flags3 & 0x40000000).  The two-state
  *      global flag g_trim_skip (default 0) selects:
  *        0 (ts0, default): pass through to the original function with original flags
  *        1 (ts1):          return 0 immediately - skips BOTH trim and WSM aging (plus
  *                          0x8/0x10 access-bit handling and MiAgeAweRegions)
- *        2 (ts2):          clear trim flags (r8d &= ~0x385, i.e. clear 0x1/0x4/0x80/0x300
- *                          including EmptyWS, keep 0x7A = 0x2/0x8/0x10/0x20/0x40 aging
- *                          and access-bit flags) and tail-jump to the original function
- *                          so the kernel runs aging, lock/attach pairs and epilogue.
- *      zstdctl ts0/ts1/ts2 only flips g_trim_skip - .text is never rewritten at runtime.
+ *      Only 0 and 1 are accepted: IOCTL values >= 2 are rejected with STATUS_INVALID_PARAMETER.
+ *      zstdctl ts0/ts1 only flips g_trim_skip - .text is never rewritten at runtime.
  *   4. All ntoskrnl code/immediate writes go through wp_write(): an MDL writable alias
  *      (mapped with MdlMappingNoExecute then set to PAGE_READWRITE, SEH-guarded and
  *      MmIsAddressValid pre-checked per page) written by one CPU inside a KeIpiGenericCall
@@ -102,7 +99,7 @@ static ULONG g_page_start = 0, g_page_end = 0;   /* ntoskrnl PAGE (pageable) sec
 static PVOID g_page_lock = NULL;      /* MmLockPagableDataSection handle (kept locked on success) */
 static ULONG g_ts_rva = 0;        /* MiTrimOrAgeWorkingSet entry RVA (trim-skip site) */
 static UCHAR *g_ts_cave = NULL;   /* trim-skip trampoline */
-static volatile LONG g_trim_skip = 0; /* 0 = off (default), 1 = skip trim+aging, 2 = skip trim only; read by trampoline */
+static volatile LONG g_trim_skip = 0; /* 0 = ts0 native pass-through (default), 1 = ts1 skip trim+aging; read by trampoline */
 static ULONG g_rva_ks_clamp = 0, g_rva_ks_chk = 0, g_rva_vspf = 0;
 
 /* original LZ4 decompressors (call targets discovered by the signature scan) */
@@ -896,49 +893,40 @@ static void put_abs_jmp(UCHAR *p, ULONG64 target)
     p[10] = 0xFF; p[11] = 0xE0;
 }
 
-/* Build the 85-byte trim-skip trampoline (all internal branches rel32).  Returns byte count
- * (85) or 0 on internal error.  Layout (verified against objdump of the emitted bytes):
+/* Build the 69-byte trim-skip trampoline (all internal branches rel32).  Returns byte count
+ * (69) or 0 on internal error.  Layout (verified against objdump of the emitted bytes):
  *   test byte [rcx+0xB8],0xF / jne orig        (WorkingSetType must be 0 = process WS)
  *   mov eax,[rcx+0x1FC] / test eax,0x40000000 / je orig   (MC Flags3 bit)
  *   mov rax,&g_trim_skip
- *   cmp dword [rax],2 / je do_ts2
- *   cmp dword [rax],1 / jne orig
+ *   cmp dword [rax],1 / jne orig               (only 1 skips; 0 or any other value runs orig)
  *   xor eax,eax / ret
- * do_ts2: and r8d,0xFFFFFC7A                 (clear 0x385 trim bits, keep 0x7A)
  * orig:   mov [rsp+0x10],rbx / movabs rax,back / jmp rax */
 static int zp_build_ts_tramp(UCHAR *b, ULONG64 flag_addr, ULONG64 back_addr)
 {
     static const UCHAR p0[] = {0xF6,0x81,0xB8,0x00,0x00,0x00,0x0F};
     static const UCHAR p1[] = {0x8B,0x81,0xFC,0x01,0x00,0x00, 0xA9,0x00,0x00,0x00,0x40};
-    static const UCHAR p_ts2[] = {0x83,0x38,0x02};
     static const UCHAR p_ts1[] = {0x83,0x38,0x01};
     static const UCHAR p_ret0[] = {0x33,0xC0,0xC3};
-    static const UCHAR p_do2[] = {0x41,0x81,0xE0,0x7A,0xFC,0xFF,0xFF};
     static const UCHAR p_orig[] = {0x48,0x89,0x5C,0x24,0x10};
     static const UCHAR p_jmp[] = {0xFF,0xE0};
-    int q = 0, f1, f2, f3, f4, pdo2, porig;
+    int q = 0, f1, f2, f3, porig;
 
     memcpy(b + q, p0, sizeof(p0)); q += (int)sizeof(p0);
     b[q++] = 0x0F; b[q++] = 0x85; f1 = q; q += 4;          /* jne orig */
     memcpy(b + q, p1, sizeof(p1)); q += (int)sizeof(p1);
     b[q++] = 0x0F; b[q++] = 0x84; f2 = q; q += 4;          /* je orig */
     b[q++] = 0x48; b[q++] = 0xB8; memcpy(b + q, &flag_addr, 8); q += 8;
-    memcpy(b + q, p_ts2, sizeof(p_ts2)); q += (int)sizeof(p_ts2);
-    b[q++] = 0x0F; b[q++] = 0x84; f3 = q; q += 4;          /* je do_ts2 */
     memcpy(b + q, p_ts1, sizeof(p_ts1)); q += (int)sizeof(p_ts1);
-    b[q++] = 0x0F; b[q++] = 0x85; f4 = q; q += 4;          /* jne orig */
+    b[q++] = 0x0F; b[q++] = 0x85; f3 = q; q += 4;          /* jne orig */
     memcpy(b + q, p_ret0, sizeof(p_ret0)); q += (int)sizeof(p_ret0);
-    pdo2 = q;
-    memcpy(b + q, p_do2, sizeof(p_do2)); q += (int)sizeof(p_do2);
     porig = q;
     memcpy(b + q, p_orig, sizeof(p_orig)); q += (int)sizeof(p_orig);
     b[q++] = 0x48; b[q++] = 0xB8; memcpy(b + q, &back_addr, 8); q += 8;
     memcpy(b + q, p_jmp, sizeof(p_jmp)); q += (int)sizeof(p_jmp);
-    if (q != 85) return 0;
+    if (q != 69) return 0;
     { LONG r; r = porig - (f1 + 4); memcpy(b + f1, &r, 4);
       r = porig - (f2 + 4); memcpy(b + f2, &r, 4);
-      r = pdo2 - (f3 + 4); memcpy(b + f3, &r, 4);
-      r = porig - (f4 + 4); memcpy(b + f4, &r, 4); }
+      r = porig - (f3 + 4); memcpy(b + f3, &r, 4); }
     return q;
 }
 
@@ -1001,8 +989,8 @@ static NTSTATUS zp_dispatch(PDEVICE_OBJECT dev, PIRP irp)
         ULONG en = *(ULONG *)irp->AssociatedIrp.SystemBuffer;
         irp->IoStatus.Information = 0;
         if (g_ts_rva && g_ts_cave) {
-            if (en > 2) st = STATUS_INVALID_PARAMETER;
-            else g_trim_skip = (LONG)en;  /* 0 / 1 / 2; .text is never rewritten */
+            if (en > 1) st = STATUS_INVALID_PARAMETER;
+            else g_trim_skip = (LONG)en;  /* 0 = ts0, 1 = ts1; .text is never rewritten */
         } else {
             st = STATUS_INVALID_DEVICE_REQUEST;
         }

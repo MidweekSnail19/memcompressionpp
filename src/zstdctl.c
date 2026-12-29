@@ -1,13 +1,12 @@
 /* zstdctl.exe - stats / runtime toggles for the zstdpoc driver.
  *
  *   zstdctl [outfile]            dump driver counters (default outfile C:\zstdctl.txt)
- *   zstdctl ts0|ts1|ts2 [outfile]
+ *   zstdctl ts0|ts1 [outfile]
  *                                trim-skip mode (flips a driver flag; .text is not touched):
- *                                ts0 = off (0), ts1 = skip trim + WSM aging (1),
- *                                ts2 = skip trim only, keep aging (2)
+ *                                ts0 = off (0), ts1 = skip trim + WSM aging (1)
  *   zstdctl ws [outfile]         set the Memory Compression WS floor   (debug driver builds only)
  *   zstdctl wd <secs> [outfile]  arm the bugcheck watchdog             (debug driver builds only)
- * Removed (no longer supported): wt0/wt1 (WT hook was removed) and oc0/oc1 (overcommit was removed).
+ * Removed (no longer supported): ts2 (trim mode 2 was removed), wt0/wt1 (WT hook), oc0/oc1 (overcommit).
  */
 #include <windows.h>
 #include <stdio.h>
@@ -54,12 +53,16 @@ int main(int argc, char **argv)
     if (argc > 1 && is_cmd(argv[1])) { cmd = argv[1]; argi = 2; }
     if (!cmd && argi < argc && argv[argi]) out = argv[argi];
 
-    /* ts0/ts1/ts2/ws take an optional outfile as the next argument */
-    if (cmd && (strcmp(cmd, "ts0") == 0 || strcmp(cmd, "ts1") == 0 || strcmp(cmd, "ts2") == 0 || strcmp(cmd, "ws") == 0)) {
+    /* ts0/ts1/ws take an optional outfile as the next argument */
+    if (cmd && (strcmp(cmd, "ts0") == 0 || strcmp(cmd, "ts1") == 0 || strcmp(cmd, "ws") == 0)) {
         if (argi < argc && argv[argi]) out = argv[argi];
     }
 
     /* commands removed from the driver: fail loudly instead of creating a junk file */
+    if (cmd && strcmp(cmd, "ts2") == 0) {
+        fprintf(stderr, "zstdctl: ts2 is no longer supported (trim mode 2 was removed; use ts0 or ts1)\n");
+        return 2;
+    }
     if (cmd && (strcmp(cmd, "wt0") == 0 || strcmp(cmd, "wt1") == 0)) {
         fprintf(stderr, "zstdctl: %s is no longer supported (WT hook was removed)\n", cmd);
         return 2;
@@ -77,7 +80,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (cmd && (strcmp(cmd, "ts0") == 0 || strcmp(cmd, "ts1") == 0 || strcmp(cmd, "ts2") == 0)) {
+    if (cmd && (strcmp(cmd, "ts0") == 0 || strcmp(cmd, "ts1") == 0)) {
         ULONG en = (ULONG)(cmd[2] - '0');
         BOOL ok = DeviceIoControl(h, IOCTL_SET_TS, &en, sizeof(en), NULL, 0, &ret, NULL);
         char m[64];
