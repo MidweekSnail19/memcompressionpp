@@ -83,15 +83,47 @@ The driver is unsigned source. To load it on a test machine:
        reg query HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc /v BootStatus
        zstdctl.exe C:\zstdctl.txt && type C:\zstdctl.txt
 
-   `BootStatus` is `ntbase=... rsds=ok lk=1 f=<sf>/<sc>/<sd>/<sq> ... nd=64 p=111111 mode=zstd lz4only=0 rb=0 ks=4 ... DONE`
-   (`n` = preallocated CCtx slots, `nd` = preallocated DCtx slots fixed at 64).  In normal mode all
-   six format-0 codec call sites are active (`p` has six digits in order `fast, dict-fast,
-   decompress, dict-decompress, HC, HC+dict`, each `1` only while that hook is currently installed
-   and active, `0` otherwise).  `LZ4Only` registry mode reports `p=000000 mode=lz4only lz4only=1`
-   with native LZ4 codec and size-limit patches only.  `ABORT_*` / `RSDS_MISMATCH` / `FAIL_CAVE`
-   / `FAIL_PATCH` without `DONE` are returned only when **zero hooks were ever written** (kernel
-   untouched and `PAGE` section unlocked).  Once any hook has been written, `DriverEntry` returns
-   `STATUS_SUCCESS` with `DONE`, keeps the driver, caves and `PAGE` section lock resident, and
-   records any compression rollback (`mode=comp_rb`, `p` decompression bits `1`, compression bits
-   `0`) or incomplete decompression installation (`mode=dec_partial`, compression bits all `0`)
-   in `mode` / `p` / `rb` (see README).
+   `BootStatus` is a readable `key=value` line. Every write (including early and failure
+   writes) emits exactly two leading fields — `status=` and `page_locked=` — with each key
+   appearing at most once on the line:
+
+       status=DONE page_locked=1 ntbase=0xfffff... kernel_match=ok site_rvas=0x4ea9d2/0x4ea9c0/0x4eabf5/0x4eabe9 cctx=16 dctx=64 cctx_bytes=0x12018 dctx_bytes=0x176e0 codec_hooks=6/6 limits=3/3 trim_hook=1 trim_mode=normal use_original_lz4=0 rollback=0 max_store_mb=131072 max_vspf_pages=4194304 prev_store_mb=0 device_status=0x0 symlink_status=0x0
+
+   Key fields (`cctx` on 8 vCPU is `16`):
+   - `status=DONE`: driver loaded and stays resident (`DriverEntry` returned `STATUS_SUCCESS`).
+     Pre-hook failure codes (`KERNEL_BUILD_MISMATCH` when the ntoskrnl CodeView RSDS GUID/Age
+     does not match, `ABORT_PAGELOCK`, `ABORT_SIG`, `ABORT_CAVE`, `ABORT_DEC`, `ABORT_SMP`,
+     `ABORT_CTX`, `FAIL_CAVE`, and `FAIL_PATCH` when zero hooks ever stayed installed) never
+     carry `status=DONE`; on those paths zero hooks were written and `page_locked=0`.
+     `NT_NOT_FOUND` (`page_locked=0`) means `ntoskrnl.exe` base could not be located. Early
+     writes (`status=enter`, `KERNEL_BUILD_MISMATCH`, `NT_NOT_FOUND`, `ABORT_PAGELOCK`) omit
+     fields that have not been computed yet; `ABORT_SIG`..`ABORT_CTX` include `ntbase`,
+     `site_rvas` and size fields; `FAIL_CAVE` / `FAIL_PATCH` also include hook/size fields.
+   - `page_locked=1`: ntoskrnl `PAGE` section locked (`MmLockPagableDataSection`) and kept locked
+     at the time this line was written (`0` once unlocked on an abort path, or before locking).
+     `kernel_match=ok`: RSDS GUID+Age matched the baseline build.
+   - `site_rvas`: the four `0x`-prefixed hex RVAs (relative to `ntbase`) of the signature-found
+     call sites in order `site_compress_fast_reset`, `site_compress_dict_prefix`,
+     `site_decompress`, `site_decompress_dict_prefix` (the four non-HC format-0 sites).
+   - `cctx` / `dctx`: preallocated CCtx / DCtx slot counts (`dctx` is fixed at 64; `cctx` is
+     `clamp(2*CPU, 16, 64)` = 16 on 8 vCPU; contexts are also preallocated in `UseOriginalLz4` mode).
+     `cctx_bytes` / `dctx_bytes` are per-context sizes in bytes.
+   - `codec_hooks=N/6`: how many of the six format-0 codec call sites are currently hooked to
+     zstd (`codec_hooks=6/6` in normal mode, `codec_hooks=0/6` in `UseOriginalLz4=1` mode, and
+     `codec_hooks=2/6` when only the two decompression hooks remain active).
+   - `limits=N/3`: how many of the three store-size limit immediates (`r_clamp`, `r_chk`,
+     `r_vspf`) are patched and active (`limits=3/3` when relaxed, `limits=0/3` if reverted).
+   - `trim_hook=1` / `0`: whether the `MiTrimOrAgeWorkingSet` trampoline is installed at boot.
+     `trim_mode=normal` (boot default) or `keep-in-ram` records `g_mc_trim_mode` at `DriverEntry`
+     time; `BootStatus` is written only at boot, so runtime switches with `zstdctl.exe mode
+     normal` / `zstdctl.exe mode keep-in-ram` are read back from the live `trim_skip` field
+     (`trim_skip=0` = `normal`, `trim_skip=1` = `keep-in-ram`) in `zstdctl` stats output.
+   - `use_original_lz4`: `1` when registry `Parameters\UseOriginalLz4` was any nonzero DWORD
+     at boot (normalized to `0`/`1`; native LZ4
+     codec + size-limit relaxation only; no codec/trim hooks). `rollback`: `0` = none, `1` =
+     compression hooks rolled back cleanly (bytes verified original, decompression kept),
+     `2` = compression rollback restore verification failed, `3` = store-size patches failed
+     verification and were rolled back. `max_store_mb` / `max_vspf_pages` are the configured
+     limits (`MaxStoreSizeMB`, `MaxStorePagefilePages` registry DWORDs, in decimal),
+     `prev_store_mb` is `SmPartition+0x8B4` before patching (decimal MB). `device_status` / `symlink_status`
+     are the NTSTATUS codes from `IoCreateDevice` / `IoCreateSymbolicLink` (`0x0` = OK).

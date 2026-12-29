@@ -1,12 +1,14 @@
 /* zstdctl.exe - stats / runtime toggles for the zstdpoc driver.
  *
- *   zstdctl [outfile]            dump driver counters (default outfile C:\zstdctl.txt)
- *   zstdctl ts0|ts1 [outfile]
- *                                trim-skip mode (flips a driver flag; .text is not touched):
- *                                ts0 = off (0), ts1 = skip trim + WSM aging (1)
- *   zstdctl ws [outfile]         set the Memory Compression WS floor   (debug driver builds only)
- *   zstdctl wd <secs> [outfile]  arm the bugcheck watchdog             (debug driver builds only)
- * Removed (no longer supported): ts2 (trim mode 2 was removed), wt0/wt1 (WT hook), oc0/oc1 (overcommit).
+ *   zstdctl [outfile]                          dump driver counters (default outfile C:\zstdctl.txt)
+ *   zstdctl mode                               dump driver counters (includes current trim_skip)
+ *   zstdctl mode normal|keep-in-ram [outfile]   trim mode for Memory Compression (.text not touched):
+ *                                              normal = native trim and aging (default at boot),
+ *                                              keep-in-ram = skip trim and WSM-path aging for MC
+ *   zstdctl ws [outfile]                       set the Memory Compression WS floor   (debug builds only)
+ *   zstdctl wd <secs> [outfile]                arm the bugcheck watchdog             (debug builds only)
+ * Removed (no longer supported): ts0/ts1 (use 'mode normal' / 'mode keep-in-ram'), ts2,
+ * wt0/wt1 (WT hook), oc0/oc1 (overcommit).
  */
 #include <windows.h>
 #include <stdio.h>
@@ -25,11 +27,11 @@ typedef struct {
 #define IOCTL_GET_STATS 0x222000
 #define IOCTL_WATCHDOG  0x222008
 #define IOCTL_SET_MINWS 0x22200C
-#define IOCTL_SET_TS    0x222010
+#define IOCTL_SET_MODE  0x222010
 
 static int is_cmd(const char *s)
 {
-    static const char *cmds[] = { "ts0", "ts1", "ts2", "ws", "wd", "wt0", "wt1", "oc0", "oc1", NULL };
+    static const char *cmds[] = { "mode", "ts0", "ts1", "ts2", "ws", "wd", "wt0", "wt1", "oc0", "oc1", NULL };
     int i;
     for (i = 0; cmds[i]; i++) if (strcmp(s, cmds[i]) == 0) return 1;
     return 0;
@@ -47,20 +49,25 @@ int main(int argc, char **argv)
     const char *out = "C:\\zstdctl.txt";
     const char *cmd = NULL;
     int argi = 1;
+    int set_mode = 0, mode_val = 0;
     HANDLE h;
     DWORD ret = 0;
 
     if (argc > 1 && is_cmd(argv[1])) { cmd = argv[1]; argi = 2; }
     if (!cmd && argi < argc && argv[argi]) out = argv[argi];
 
-    /* ts0/ts1/ws take an optional outfile as the next argument */
-    if (cmd && (strcmp(cmd, "ts0") == 0 || strcmp(cmd, "ts1") == 0 || strcmp(cmd, "ws") == 0)) {
+    /* ws takes an optional outfile as the next argument */
+    if (cmd && strcmp(cmd, "ws") == 0) {
         if (argi < argc && argv[argi]) out = argv[argi];
     }
 
-    /* commands removed from the driver: fail loudly instead of creating a junk file */
+    /* commands removed from the driver: fail loudly before opening device or creating any file */
+    if (cmd && (strcmp(cmd, "ts0") == 0 || strcmp(cmd, "ts1") == 0)) {
+        fprintf(stderr, "zstdctl: %s is no longer supported (use 'zstdctl mode normal' or 'zstdctl mode keep-in-ram')\n", cmd);
+        return 2;
+    }
     if (cmd && strcmp(cmd, "ts2") == 0) {
-        fprintf(stderr, "zstdctl: ts2 is no longer supported (trim mode 2 was removed; use ts0 or ts1)\n");
+        fprintf(stderr, "zstdctl: ts2 is no longer supported (trim mode 2 was removed)\n");
         return 2;
     }
     if (cmd && (strcmp(cmd, "wt0") == 0 || strcmp(cmd, "wt1") == 0)) {
@@ -71,6 +78,15 @@ int main(int argc, char **argv)
         fprintf(stderr, "zstdctl: %s is no longer supported (overcommit was removed)\n", cmd);
         return 2;
     }
+    if (cmd && strcmp(cmd, "mode") == 0 && argi < argc) {
+        if (strcmp(argv[argi], "normal") == 0) { set_mode = 1; mode_val = 0; argi++; }
+        else if (strcmp(argv[argi], "keep-in-ram") == 0) { set_mode = 1; mode_val = 1; argi++; }
+        else {
+            fprintf(stderr, "zstdctl: unknown mode '%s' (expected 'normal' or 'keep-in-ram')\n", argv[argi]);
+            return 2;
+        }
+        if (argi < argc && argv[argi]) { out = argv[argi]; argi++; }
+    }
 
     h = CreateFileA("\\\\.\\ZstdPoc", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) {
@@ -80,12 +96,14 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (cmd && (strcmp(cmd, "ts0") == 0 || strcmp(cmd, "ts1") == 0)) {
-        ULONG en = (ULONG)(cmd[2] - '0');
-        BOOL ok = DeviceIoControl(h, IOCTL_SET_TS, &en, sizeof(en), NULL, 0, &ret, NULL);
-        char m[64];
-        sprintf(m, "set_trimskip %lu -> %s\n", en, ok ? "ok" : "fail");
+    if (cmd && strcmp(cmd, "mode") == 0 && set_mode) {
+        ULONG en = (ULONG)mode_val;
+        BOOL ok = DeviceIoControl(h, IOCTL_SET_MODE, &en, sizeof(en), NULL, 0, &ret, NULL);
+        char m[96];
+        sprintf(m, "mode=%s -> %s\n", mode_val ? "keep-in-ram" : "normal", ok ? "ok" : "fail");
         write_msg(out, m);
+        fputs(m, stdout);
+        fflush(stdout);
         CloseHandle(h); return ok ? 0 : 1;
     }
     if (cmd && strcmp(cmd, "ws") == 0) {
@@ -128,7 +146,7 @@ int main(int argc, char **argv)
         { char m[64]; sprintf(m, "watchdog %lu s -> %s\n", secs, ok ? "ok" : "fail"); write_msg(out, m); }
         CloseHandle(h); return ok ? 0 : 1;
     }
-    if (cmd) { CloseHandle(h); return 2; }
+    if (cmd && strcmp(cmd, "mode") != 0) { CloseHandle(h); return 2; }
 
     {
         ZP_STATS s; BOOL ok = DeviceIoControl(h, IOCTL_GET_STATS, NULL, 0, &s, sizeof(s), &ret, NULL);
@@ -137,7 +155,7 @@ int main(int argc, char **argv)
             if (f) {
                 fprintf(f, "comp_calls=%llu comp_bytes=%llu comp_err=%llu dec_calls=%llu dec_bytes=%llu dec_err=%llu level=%llu ntbase=%llx\n",
                         s.c_calls, s.c_bytes, s.c_err, s.d_calls, s.d_bytes, s.d_err, s.level, s.ntbase);
-                fprintf(f, "pc_calls=%llu fb_calls=%llu fb_err=%llu slot_miss=%llu hc_calls=%llu hc_dict_calls=%llu hc_err=%llu last_zerr=%llu last_srcsize=%llu last_src8=%llx last_flags=%llu\n",
+                fprintf(f, "pc_calls=%llu lz4_fallback_calls=%llu lz4_fallback_errors=%llu context_wait_failures=%llu hc_calls=%llu hc_dict_calls=%llu hc_err=%llu last_zerr=%llu last_srcsize=%llu last_src8=%llx last_flags=%llu\n",
                         s.pc_calls, s.fb_calls, s.fb_err, s.d_slot_miss, s.hc_calls, s.hc_dict_calls, s.hc_err, s.last_zerr, s.last_srcsize, s.last_src8, s.last_flags);
                 fprintf(f, "ks_old=%llu ks_now=%llu ks_clamp=%llx ks_chk=%llx ks4=%llx trim_skip=%llu\n",
                         s.ks_old, s.ks_now, s.ks_clamp, s.ks_chk, s.ks4, s.trim_skip);

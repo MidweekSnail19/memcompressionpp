@@ -10,7 +10,9 @@
     2. enable test signing if it is not already on (reboot, then run again)
     3. copy zstdpoc.sys to %SystemRoot%\System32\drivers\zstdpoc.sys
     4. create/update the kernel service (ImagePath = \SystemRoot\System32\drivers\zstdpoc.sys, Start=0)
-    5. derive + write the dynamic size parameters (patch_sizes.ps1, based on RAM)
+    5. clean legacy parameter values (StoreCapMB, VspfCapPages, LZ4Only) and stale BootStatus
+    6. derive + write the dynamic size parameters (patch_sizes.ps1, based on RAM:
+       MaxStoreSizeMB and MaxStorePagefilePages)
 #>
 param(
   [string]$Driver = (Join-Path $PSScriptRoot 'build\zstdpoc.sys'),
@@ -48,7 +50,6 @@ if (Test-Path $Driver) {
 }
 
 # --- test signing (language independent: the bcdedit element name is localized, so
-
 #     accept the English name or the zh-CN name and both Yes/是 values) ------------------------
 $bcd = (& bcdedit /enum '{current}' 2>&1 | Out-String)
 $tsOn = $false
@@ -65,12 +66,47 @@ if (-not $tsOn) {
 }
 if (-not (Test-Path $Driver)) { throw "driver not found: $Driver  (build it first, see BUILD.md)" }
 $dst = Join-Path $env:SystemRoot 'System32\drivers\zstdpoc.sys'
-Copy-Item $Driver $dst -Force
-$svc = 'HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc'
-if (-not (Test-Path $svc)) {
-  & sc.exe create zstdpoc type= kernel start= demand binPath= $dst | Out-Null
+try {
+  Copy-Item $Driver $dst -Force -ErrorAction Stop
+} catch {
+  # A running kernel driver image file is locked against in-place overwrite (DriverUnload is NULL).
+  # Rename works on loaded images on the same NTFS volume: move the old image to TEMP, then write the new one.
+  $oldImg = Join-Path $env:TEMP ('zstdpoc.prev.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.sys')
+  Move-Item -Path $dst -Destination $oldImg -Force -ErrorAction Stop
+  Copy-Item $Driver $dst -Force -ErrorAction Stop
+  Write-Warning "Previous driver image moved to $oldImg (old driver stays in memory until reboot)."
 }
-Set-ItemProperty $svc -Name ImagePath -Value '\SystemRoot\System32\drivers\zstdpoc.sys'
+$svc = 'HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc'
+# Register with SCM if SCM does not know the service yet. A bare registry key under Services\zstdpoc
+# (e.g. pre-created for Parameters values, or left over from an earlier manual edit) is NOT enough:
+# without Type=1 and an SCM service record SCM ignores it. Always verify sc.exe exit codes.
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'   # native stderr must not throw NativeCommandError before exit-code check (PS 5.1)
+& sc.exe query zstdpoc 2>&1 | Out-Null
+$svcKnownToScm = ($LASTEXITCODE -eq 0)
+$scCreateRc = 0
+$scCreateOut = ''
+if (-not $svcKnownToScm) {
+  $scCreateOut = (& sc.exe create zstdpoc type= kernel start= demand binPath= $dst 2>&1 | Out-String)
+  $scCreateRc = $LASTEXITCODE
+}
+$ErrorActionPreference = $prevEap
+if (-not $svcKnownToScm -and $scCreateRc -ne 0) {
+  throw "sc.exe create zstdpoc failed (exit $scCreateRc): $($scCreateOut.Trim())"
+}
+Set-ItemProperty $svc -Name Type -Value 1 -Type DWord
+Set-ItemProperty $svc -Name ErrorControl -Value 1 -Type DWord
+Set-ItemProperty $svc -Name ImagePath -Value '\SystemRoot\System32\drivers\zstdpoc.sys' -Type ExpandString
 Set-ItemProperty $svc -Name Start -Value 0 -Type DWord
-& (Join-Path $PSScriptRoot 'patch_sizes.ps1') -RamMB $RamMB
-"installed: $dst  (Start=0, ImagePath=\SystemRoot\System32\drivers\zstdpoc.sys). Reboot, then run zstdctl.exe."
+& sc.exe query zstdpoc 2>&1 | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "service zstdpoc is not visible to SCM after registration (sc query exit $LASTEXITCODE)" }
+# Remove stale BootStatus from an earlier install and all legacy parameter names so the new
+# build never inherits old settings (UseOriginalLz4 is a current parameter and is left alone).
+Remove-ItemProperty -Path $svc -Name BootStatus -Force -ErrorAction SilentlyContinue
+$parKey = "$svc\Parameters"
+if (-not (Test-Path $parKey)) { New-Item -Path $parKey -Force | Out-Null }
+foreach ($legacy in @('StoreCapMB', 'VspfCapPages', 'LZ4Only')) {
+  Remove-ItemProperty -Path $parKey -Name $legacy -Force -ErrorAction SilentlyContinue
+}
+& (Join-Path $PSScriptRoot 'patch_sizes.ps1') -RamMB $RamMB | Out-Host
+"installed: $dst  (Start=0, ImagePath=\SystemRoot\System32\drivers\zstdpoc.sys, MaxStoreSizeMB/MaxStorePagefilePages written, legacy values cleaned). Reboot, then run zstdctl.exe (default mode normal; 'zstdctl.exe mode keep-in-ram' switches trim mode without rewriting .text)."
