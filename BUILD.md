@@ -20,7 +20,15 @@ Both libraries are compiled statically into the driver (zstd: `-DZSTD_DISABLE_AS
 export PATH=/c/msys64/ucrt64/bin:$PATH
 ZSTD_DIR=/path/to/zstd-1.6.0/lib ZYDIS_DIR=/path/to/Zydis ./build.sh
 # -> build/zstdpoc.sys  build/zstdctl.exe
+
+# other modes:
+#   ./build.sh clean     remove build/
+#   ./build.sh rebuild   remove build/ and compile everything from scratch
 ```
+
+Incremental builds recompile a zstd/Zydis object only when its source is newer than the
+object (or when the compiler/flags stamp `build/.build_flags` changed); `src/zstdpoc.c` and
+`src/zstdctl.c` are always recompiled.
 
 `build.sh` compiles:
 
@@ -32,7 +40,8 @@ ZSTD_DIR=/path/to/zstd-1.6.0/lib ZYDIS_DIR=/path/to/Zydis ./build.sh
       -DZYAN_NO_LIBC -DZYCORE_STATIC_BUILD -DZYDIS_STATIC_BUILD -DZYDIS_DISABLE_ENCODER
       -DZYDIS_DISABLE_FORMATTER -DZYDIS_DISABLE_AVX512 -DZYDIS_DISABLE_KNC
 
-- the zstd subset (common, compress, decompress — 26 `.c` files) and the Zydis decoder
+- the zstd subset (common, compress, decompress — 23 `.c` files; the single-threaded
+  one-shot level-1 path does not need `pool.c`, `threading.c` or `zstdmt_compress.c`) and the Zydis decoder
   (`Decoder DecoderData MetaInfo Mnemonic Register Segment SharedData String Utils Zydis`);
 - links:
 
@@ -74,5 +83,8 @@ The driver is unsigned source. To load it on a test machine:
        reg query HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc /v BootStatus
        zstdctl.exe C:\zstdctl.txt && type C:\zstdctl.txt
 
-   `BootStatus` starts with `ntbase=... p=1111 ...` when all four codec sites were patched
-   (`p=<f>/<c>/<d>/<q>`; negative values mean a signature was not found — unsupported kernel).
+   `BootStatus` is `ntbase=... rsds=ok f=<sf>/<sc>/<sd>/<sq> ... p=1111 ... DONE` when the
+   kernel passed the RSDS build check, all four codec call sites were found and patched
+   (`p=1111`), and the store-size / trim-skip patches were applied. Any failure stops before
+   patching and ends with an explicit token (`RSDS_MISMATCH`, `ABORT_SIG`, `ABORT_CAVE`,
+   `ABORT_DEC`, `ABORT_SMP`, `ABORT_CTX`, `FAIL_PATCH`).

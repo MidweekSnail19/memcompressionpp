@@ -12,6 +12,15 @@
       StoreCapMB    = clamp(max(128 GB, 16 x RAM), 1 TB)      -> region pointer table = StoreCapMB*8 regions * 8 B = MB*64 B
       VspfCapPages  = round_up_1GB(max(16 GB, 4 x RAM))       -> VSPF free-space bitmap  = pages/8 B
   The count clamp / validation immediate are derived inside the driver: clamp = StoreCapMB*8, check = clamp-1.
+
+  Memory cost of the lifted StoreCapMB: the region pointer table lives in non-paged pool
+  (the store's SmAllocEx calls ExAllocatePool2 with POOL_FLAG_NON_PAGED = 0x40, tag 'SmSt').
+  Per store (one compressed store per process), the table is StoreCapMB * 8 pointers x 8 bytes:
+      128 GB (default) -> 1,048,576 regions ->  8 MB   non-paged
+      512 GB (32 GB RAM, 16x)  -> 4,194,304 regions -> 32 MB non-paged
+      1 TB   (>=64 GB RAM, cap) -> 8,388,608 regions -> 64 MB non-paged
+  On a 32 GB+ machine the default StoreCapMB therefore reserves 32-64 MB of non-paged pool per
+  started store; lower StoreCapMB or pass -StoreCapMB explicitly if that is too much.
 #>
 param(
   [int]$RamMB = 0,
@@ -39,13 +48,16 @@ if ($VspfCapPages -le 0) {
   if ($v -gt $maxVspf) { $v = $maxVspf }                  # 32-bit ceiling (~16 TB)
   $VspfCapPages = $v
 }
-
-Set-ItemProperty $key -Name StoreCapMB   -Value ([int]$StoreCapMB)    -Type DWord
-Set-ItemProperty $key -Name VspfCapPages -Value ([long]$VspfCapPages) -Type DWord
+# The driver stores both as 32-bit DWORDs (StoreCapMB <= 0x100000, VspfCapPages <= 0xFFFFFFFE):
+# cast explicitly to [uint32] so values above Int32.MaxValue are not rejected by the DWord conversion.
+if ($StoreCapMB -lt 256 -or $StoreCapMB -gt 1048576) { throw "StoreCapMB out of range (256..1048576): $StoreCapMB" }
+if ($VspfCapPages -lt 262144 -or $VspfCapPages -gt 4294967294) { throw "VspfCapPages out of range (262144..4294967294): $VspfCapPages" }
+Set-ItemProperty $key -Name StoreCapMB   -Value ([uint32]$StoreCapMB)    -Type DWord
+Set-ItemProperty $key -Name VspfCapPages -Value ([uint32]$VspfCapPages)  -Type DWord
 
 $count = [long]$StoreCapMB * 8
 $vspfGB = $VspfCapPages * 4 / 1048576
 "RAM MB            : $RamMB"
-"StoreCapMB        : $StoreCapMB MB  (count = $count regions x 128 KB = $([Math]::Round($count*128/1048576,1)) GB, region table = $([Math]::Round($count*8/1MB,1)) MB per store)"
+"StoreCapMB        : $StoreCapMB MB  (count = $count regions x 128 KB = $([Math]::Round($count*128/1048576,1)) GB, region table = $([Math]::Round($count*8/1MB,1)) MB non-paged per store)"
 "VspfCapPages      : $VspfCapPages pages = $([Math]::Round($vspfGB,1)) GB  (bitmap ~ $([Math]::Round($VspfCapPages/8/1MB,2)) MB)"
 "written to        : $key"

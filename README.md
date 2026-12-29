@@ -4,28 +4,40 @@ A small kernel driver that switches the Windows **Memory Compression** store (St
 "format 0" = LZ4) from LZ4 to **zstd 1.6.0 level 1** — every page compressed into the
 compressed store goes through zstd instead of LZ4 — plus a couple of store size-limit lifts.
 
-> Proof of concept for x64 Windows 11 (tested on kernel `10.0.26100.10248`).
-> The driver patches `ntoskrnl` at load; every patch site is found by a byte-signature scan
-> (no hard-coded RVAs). It needs test signing, Secure Boot off and PatchGuard disabled
-> (e.g. EfiGuard). **Unsupported, test VM only — can BSOD.**
+> Proof of concept for x64 Windows 11. Baseline: kernel `10.0.26100.10248` (ntkrnlmp.pdb
+> RSDS `21a72870-b43d-e2bd-731d-cbdaa3a5643f`, age 1). The driver checks that CodeView record
+> at load; on any other kernel it patches **nothing** and reports `RSDS_MISMATCH`.
+> It needs test signing, Secure Boot off and PatchGuard disabled (e.g. EfiGuard).
+> **Unsupported, test VM only — can BSOD.**
 
 ## What it patches (at DriverEntry)
 
+Every code patch site is located by a byte-signature scan of the ntoskrnl PE `.text` section
+(bounded, page-validity guarded); there are **no hard-coded-RVA fallbacks**. If any required
+site or trampoline cave is missing, the driver aborts before modifying the kernel and says so
+in `BootStatus`. What is still bound to the exact kernel build (checked by the RSDS gate) are
+the data-structure offsets and global pointers listed in the last row.
+
 | # | site | effect |
 |---|---|---|
-| 1 | Store Manager format-0 codec call sites (4): `LZ4_compress_fast_extState_fastReset`, `RtlLz4CompressDictPrefix`, `RtlLz4Decompress`, `RtlLz4DecompressDictPrefix` | routed to zstd 1.6.0 level 1 (`ZcCompress0/P`, `ZcDecompress0/P`). Pages compressed before the driver was loaded are read back through the original LZ4 (`fb_calls`). |
+| 1 | Store Manager format-0 codec call sites (4): `LZ4_compress_fast_extState_fastReset`, `RtlLz4CompressDictPrefix`, `RtlLz4Decompress`, `RtlLz4DecompressDictPrefix` | routed to zstd 1.6.0 level 1 (`ZcCompress0/P`, `ZcDecompress0/P`). Pages compressed before the driver was loaded are read back through the original LZ4 (`fb_calls`). A zstd-magic hit that is not a valid zstd frame falls back to LZ4 before failing (`0xC00004E0`); a decompressed length other than 4096 returns `0xC0000102`. |
 | 2 | `SmPartition +0x8B4`, the `SmpDirtyStoreCreate` clamp immediate, the `SmStStart` check immediate | compressed-store size limit ← `StoreCapMB` (registry, default 128 GB) |
 | 3 | `MiStoreExtendVirtualPagefile` | Virtual Store Paging File cap ← `VspfCapPages` (registry, default 16 GB) |
-| 4 | `MiTrimOrAgeWorkingSet` + `EPROCESS.Flags3 & 0x40000000` (Memory Compression process) → return 0 | trim-skip: the Memory Compression working set is not trimmed. Applied at load; `zstdctl ts0`/`ts1` toggle. |
+| 4 | `MiTrimOrAgeWorkingSet` + `EPROCESS.Flags3 & 0x40000000` (Memory Compression process) → return 0 | trim-skip: the Memory Compression working set is not trimmed. The trampoline checks a driver flag (`g_trim_skip`, default on); `zstdctl ts0`/`ts1` flips the flag and never rewrites `.text` at runtime. |
+| — | data offsets tied to the RSDS-validated build: `PspSystemPartition` (`0xFC7EE0`), `SmPartition` (`+0x18`), its store size (`+0x8B4`), the `MiTrimOrAgeWorkingSet` site signature | validated by the RSDS check above |
 
-The source also contains an overcommit PoC (commit-limit field `part+0x4C98` → `0x7FFFFFFFFFFF`
-and the pagefile-extension helpers around it). It is **disabled in this build** (`g_oc_on = 0`):
-the commit limit stays stock.
+Compression uses statically allocated, non-paged (`NonPagedPoolNx`) zstd contexts created with
+`ZSTD_initStaticCCtx`/`ZSTD_initStaticDCtx` at load and handed out through a lock-free slot
+bitmap; there is no pool allocation on the compress/decompress path. All `.text` writes go
+through a `KeIpiGenericCall` barrier (every other CPU parked at IPI level) with per-CPU CR0.WP.
+
+The overcommit PoC of earlier builds has been removed (`g_oc_on = 0`); the commit limit stays
+stock. `DriverUnload` is `NULL` on purpose: unloading while compressed pages reference the zstd
+code would bugcheck, so the driver stays loaded until reboot.
 
 ## Requirements
 
-- x64 Windows 11, kernel `10.0.26100.10248` (tested; other builds: signatures may not match →
-  the driver logs the failed patch and leaves the kernel untouched — check `BootStatus`)
+- x64 Windows 11, kernel `10.0.26100.10248` (RSDS-validated; other builds are refused)
 - **Test signing ON**, **Secure Boot OFF**
 - **PatchGuard disabled** (e.g. [EfiGuard](https://github.com/Mattiwatti/EfiGuard)) — the driver
   patches `ntoskrnl .text`
@@ -43,18 +55,25 @@ reg query HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc /v BootStatus
 .\build\zstdctl.exe C:\zstdctl.txt ; type C:\zstdctl.txt
 ```
 
-`BootStatus` looks like `ntbase=0xfffff... ... p=1111 ...` when all four codec sites were
-patched (`p=<f>/<c>/<d>/<q>`; negative = signature not found).
+`install.ps1` prints Secure Boot / VBS+HVCI / BitLocker / signature status before installing,
+enables test signing if needed (language-independent check), copies the driver to
+`System32\drivers\zstdpoc.sys`, creates the `zstdpoc` kernel service (`Start=0`,
+`ImagePath=\SystemRoot\System32\drivers\zstdpoc.sys`) and writes the size parameters
+(`patch_sizes.ps1`, derived from RAM). It does not touch PatchGuard.
 
-`install.ps1` copies the driver to `System32\drivers\zstdpoc.sys`, creates the `zstdpoc`
-kernel service (`Start=0`, `ImagePath=\SystemRoot\System32\drivers\zstdpoc.sys`) and writes
-the size parameters (`patch_sizes.ps1`, derived from RAM). It does not touch PatchGuard.
+`BootStatus` looks like `ntbase=0xfffff... rsds=ok ... f=.../.../.../... p=1111 ... DONE`
+when all four codec sites were patched (`p=<f>/<c>/<d>/<q>`; values other than 1 mean failed).
+Failures are explicit: `RSDS_MISMATCH`, `ABORT_SIG`, `ABORT_CAVE`, `ABORT_DEC`, `ABORT_SMP`,
+`ABORT_CTX`.
 
 ## Uninstall
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File uninstall.ps1   # admin; reboot afterwards
 ```
+
+`DriverUnload` is `NULL`, so `sc stop` does not unload the running driver; the kernel stays
+patched until the next reboot.
 
 ## Registry parameters (optional)
 
@@ -65,17 +84,27 @@ powershell -ExecutionPolicy Bypass -File uninstall.ps1   # admin; reboot afterwa
 | `StoreCapMB` | per-process compressed-store size, MB | `0x20000` (128 GB) | `clamp(max(128 GB, 16 × RAM), 1 TB)` |
 | `VspfCapPages` | Virtual Store Paging File cap, 4 KB pages | `0x400000` (16 GB) | `round_up_1GB(max(16 GB, 4 × RAM))`, ≤ `0xFFFFFFFE` |
 
+Lifting `StoreCapMB` costs non-paged pool for the per-store region pointer table
+(`StoreCapMB × 8` pointers × 8 bytes): 8 MB at 128 GB, 32 MB at 512 GB (32 GB RAM),
+64 MB at 1 TB (≥ 64 GB RAM) — see the header of `patch_sizes.ps1`.
+
 ## zstdctl
 
 `zstdctl.exe [outfile]` — read driver counters (default output `C:\zstdctl.txt`):
 `comp_calls/comp_bytes/comp_err` (zstd compress), `dec_calls/dec_bytes/dec_err` (zstd
 decompress), `fb_calls/fb_err` (LZ4 fallback), `ks_*` (store-size patch), `ks4` (first byte at
-the trim site: `e9` = trim-skip on, `48` = off).
+the trim site: `e9` = trampoline installed), `trim_skip` (1 = trim-skip on, 0 = off).
 
-Runtime toggles: `zstdctl ts0` / `ts1` (trim-skip off / on), `zstdctl oc0` / `oc1` (overcommit —
-disabled in this build), `ws` (Memory Compression WS floor), `wd <sec>` (watchdog).
+Runtime toggles: `zstdctl ts0` / `ts1` (trim-skip off / on). `ws` and `wd <sec>` exist only in
+a driver built with `-DZP_DEBUG_IOCTLS`; the default build rejects them. `wt0/wt1` and
+`oc0/oc1` were removed.
+
+The control device `\Device\ZstdPoc` is created with an explicit DACL granting only SYSTEM and
+Administrators full access (SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`).
 
 ## Measured results (3 GB VM, Windows 11 26H2)
+
+Measured with the pre-hardening oc0 build (zstd + ts0, same feature set as this driver):
 
 - **Compressed store size** (same 1 GB of pages, readback workload): zstd 77–113 MB vs LZ4
   115–133 MB of store virtual size — zstd compresses ~20–40 % smaller.
@@ -87,9 +116,13 @@ disabled in this build), `ws` (Memory Compression WS floor), `wd <sec>` (watchdo
 - Per-page microbenchmark (4 KB pages, user mode): zstd level 1 **626 B/page** vs LZ4 fast
   **879 B/page**; compress 6.3 vs 2.2 µs/page, decompress 2.3 vs 0.64 µs/page.
 
+Not yet re-measured on the current hardened build (see the report that accompanies this
+change); `zstd + ts1` (trim-skip ON) has only been exercised on earlier PoC builds, not on this
+release build.
+
 ## Notes / limitations
 
 - Format-0 (LZ4) path only. Pages compressed by LZ4 before load still decompress via LZ4.
-- All patch sites are signature-based for this kernel build; an update can invalidate them
-  (the driver then simply doesn't patch — see `BootStatus`).
+- The kernel build is validated by RSDS; a different build is refused. The data offsets in
+  the table above remain tied to `10.0.26100.10248`.
 - Long-running stability is not guaranteed. Test VM only. No warranty.

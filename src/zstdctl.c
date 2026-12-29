@@ -1,79 +1,144 @@
+/* zstdctl.exe - stats / runtime toggles for the zstdpoc driver.
+ *
+ *   zstdctl [outfile]            dump driver counters (default outfile C:\zstdctl.txt)
+ *   zstdctl ts0|ts1 [outfile]    trim-skip off / on (flips a driver flag; .text is not touched)
+ *   zstdctl ws [outfile]         set the Memory Compression WS floor   (debug driver builds only)
+ *   zstdctl wd <secs> [outfile]  arm the bugcheck watchdog             (debug driver builds only)
+ * Removed (no longer supported): wt0/wt1 (WT hook was removed) and oc0/oc1 (overcommit was removed).
+ */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
-typedef struct { unsigned long long c_calls, c_bytes, c_err, d_calls, d_bytes, d_err, level, ntbase, pc_calls, fb_calls, fb_err, last_zerr, last_srcsize, last_src8, last_flags, ks_old, ks_now, ks_imm, trim_calls, trim_q, wt_on, ks_clamp, ks_chk, ws_pid, ws_old_min, ws_old_max, ws_flags_old, ks4, ext_nudge, ext_work, ext_avail, ext_call, ext_ret, iea0, iea1, iea2, iea3, iea_n, pfpart, p99c, p998, ep_n, ep_size, ep_idx, ep_e0, ep_e4; } ZP_STATS;
+typedef struct {
+    unsigned long long c_calls, c_bytes, c_err, d_calls, d_bytes, d_err, level, ntbase;
+    unsigned long long pc_calls, fb_calls, fb_err, last_zerr, last_srcsize, last_src8, last_flags;
+    unsigned long long ks_old, ks_now, ks_clamp, ks_chk, ks4, trim_skip;
+    unsigned long long ws_pid, ws_old_min, ws_old_max, ws_flags_old;
+} ZP_STATS;
 
-int main(int argc, char **argv) {
-    const char *out = argc > 1 ? argv[1] : "C:\\zstdctl.txt";
+#define IOCTL_GET_STATS 0x222000
+#define IOCTL_WATCHDOG  0x222008
+#define IOCTL_SET_MINWS 0x22200C
+#define IOCTL_SET_TS    0x222010
+
+static int is_cmd(const char *s)
+{
+    static const char *cmds[] = { "ts0", "ts1", "ws", "wd", "wt0", "wt1", "oc0", "oc1", NULL };
+    int i;
+    for (i = 0; cmds[i]; i++) if (strcmp(s, cmds[i]) == 0) return 1;
+    return 0;
+}
+static int is_digits(const char *s) { if (!s || !*s) return 0; while (*s) { if (*s < '0' || *s > '9') return 0; s++; } return 1; }
+
+static void write_msg(const char *out, const char *msg)
+{
     FILE *f = fopen(out, "wb");
-    HANDLE h = CreateFileA("\\\\.\\ZstdPoc", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (f) { fprintf(f, "%s", msg); fclose(f); }
+}
+
+int main(int argc, char **argv)
+{
+    const char *out = "C:\\zstdctl.txt";
+    const char *cmd = NULL;
+    int argi = 1;
+    HANDLE h;
+    DWORD ret = 0;
+
+    if (argc > 1 && is_cmd(argv[1])) { cmd = argv[1]; argi = 2; }
+    if (!cmd && argi < argc && argv[argi]) out = argv[argi];
+
+    /* ts0/ts1/ws take an optional outfile as the next argument */
+    if (cmd && (strcmp(cmd, "ts0") == 0 || strcmp(cmd, "ts1") == 0 || strcmp(cmd, "ws") == 0)) {
+        if (argi < argc && argv[argi]) out = argv[argi];
+    }
+
+    /* commands removed from the driver: fail loudly instead of creating a junk file */
+    if (cmd && (strcmp(cmd, "wt0") == 0 || strcmp(cmd, "wt1") == 0)) {
+        fprintf(stderr, "zstdctl: %s is no longer supported (WT hook was removed)\n", cmd);
+        return 2;
+    }
+    if (cmd && (strcmp(cmd, "oc0") == 0 || strcmp(cmd, "oc1") == 0)) {
+        fprintf(stderr, "zstdctl: %s is no longer supported (overcommit was removed)\n", cmd);
+        return 2;
+    }
+
+    h = CreateFileA("\\\\.\\ZstdPoc", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) {
-        if (f) { fprintf(f, "open failed %lu\n", GetLastError()); fclose(f); }
+        char m[64];
+        sprintf(m, "open failed %lu\n", GetLastError());
+        write_msg(out, m);
         return 1;
     }
-    if (argc > 1 && strcmp(argv[1], "ws") == 0) {
+
+    if (cmd && (strcmp(cmd, "ts0") == 0 || strcmp(cmd, "ts1") == 0)) {
+        ULONG en = (cmd[2] == '1') ? 1 : 0;
+        BOOL ok = DeviceIoControl(h, IOCTL_SET_TS, &en, sizeof(en), NULL, 0, &ret, NULL);
+        char m[64];
+        sprintf(m, "set_trimskip %lu -> %s\n", en, ok ? "ok" : "fail");
+        write_msg(out, m);
+        CloseHandle(h); return ok ? 0 : 1;
+    }
+    if (cmd && strcmp(cmd, "ws") == 0) {
         typedef LONG (NTAPI *pNtQSI)(ULONG, PVOID, ULONG, PULONG);
         pNtQSI q = (pNtQSI)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
-        ULONG sz = 4 << 20; unsigned char *buf = (unsigned char *)VirtualAlloc(NULL, sz, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE);
-        ULONG ret = 0; unsigned long pid = 0;
-        if (q && buf && q(5, buf, sz, &ret) == 0) {
-            unsigned char *p = buf;
-            while (1) {
-                ULONG next = *(ULONG *)p; USHORT len = *(USHORT *)(p + 0x38); WCHAR *name = *(WCHAR **)(p + 0x40);
-                if (name && len > 0) { WCHAR tmp[128]; size_t n = len/2; if (n > 127) n = 127; wmemcpy(tmp, name, n); tmp[n] = 0;
-                    if (_wcsicmp(tmp, L"Memory Compression") == 0 || _wcsicmp(tmp, L"MemCompression") == 0) { pid = (unsigned long)*(ULONG_PTR *)(p + 0x50); break; } }
-                if (!next) break; p += next;
+        ULONG sz = 4 << 20, i;
+        unsigned char *buf = (unsigned char *)VirtualAlloc(NULL, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        ULONG nret = 0, pid = 0;
+        if (q && buf) {
+            if (q(5, buf, sz, &nret) == 0) {
+                unsigned char *p = buf;
+                for (i = 0; i + 0x58 <= nret && i + 0x58 <= sz; ) {
+                    ULONG next = *(ULONG *)(p + i);
+                    USHORT len = *(USHORT *)(p + i + 0x38);
+                    WCHAR *name = *(WCHAR **)(p + i + 0x40);
+                    if (name && len > 0) {
+                        WCHAR tmp[128]; size_t n = len / 2; if (n > 127) n = 127;
+                        wmemcpy(tmp, name, n); tmp[n] = 0;
+                        if (_wcsicmp(tmp, L"Memory Compression") == 0 || _wcsicmp(tmp, L"MemCompression") == 0) { pid = (ULONG)*(ULONG_PTR *)(p + i + 0x50); break; }
+                    }
+                    if (next == 0 || next < 0x58 || next > nret - i) break;
+                    i += next;
+                }
             }
+            VirtualFree(buf, 0, MEM_RELEASE);
+        } else if (buf) {
+            VirtualFree(buf, 0, MEM_RELEASE);
         }
-        ULONG p32 = (ULONG)pid; DWORD r2 = 0;
-        BOOL ok = (pid != 0) && DeviceIoControl(h, 0x22200C, &p32, sizeof(p32), NULL, 0, &r2, NULL);
-        if (f) { fprintf(f, "set_minws pid=%lu -> %s\n", pid, ok ? "ok" : "fail"); fclose(f); }
+        { ULONG p32 = pid; BOOL ok = (pid != 0) && DeviceIoControl(h, IOCTL_SET_MINWS, &p32, sizeof(p32), NULL, 0, &ret, NULL);
+          char m[80]; sprintf(m, "set_minws pid=%lu -> %s\n", (unsigned long)pid, ok ? "ok" : "fail"); write_msg(out, m);
+          CloseHandle(h); return ok ? 0 : 1; }
+    }
+    if (cmd && strcmp(cmd, "wd") == 0) {
+        ULONG secs = 0; BOOL ok;
+        if (argi < argc && is_digits(argv[argi])) { secs = (ULONG)atoi(argv[argi]); argi++; }
+        if (argi < argc && argv[argi]) out = argv[argi];
+        ok = DeviceIoControl(h, IOCTL_WATCHDOG, &secs, sizeof(secs), NULL, 0, &ret, NULL);
+        { char m[64]; sprintf(m, "watchdog %lu s -> %s\n", secs, ok ? "ok" : "fail"); write_msg(out, m); }
         CloseHandle(h); return ok ? 0 : 1;
     }
-    if (argc > 1 && strcmp(argv[1], "wd") == 0) {
-        ULONG secs = (argc > 2) ? (ULONG)atoi(argv[2]) : 0; DWORD ret = 0;
-        BOOL ok = DeviceIoControl(h, 0x222008, &secs, sizeof(secs), NULL, 0, &ret, NULL);
-        if (f) { fprintf(f, "watchdog %lu s -> %s\n", secs, ok ? "ok" : "fail"); fclose(f); }
-        CloseHandle(h); return ok ? 0 : 1;
-    }
-    if (argc > 1 && (strcmp(argv[1], "oc0") == 0 || strcmp(argv[1], "oc1") == 0)) {
-        ULONG en = (argv[1][2] == '1') ? 1 : 0; DWORD ret = 0;
-        BOOL ok = DeviceIoControl(h, 0x222014, &en, sizeof(en), NULL, 0, &ret, NULL);
-        if (f) { fprintf(f, "set_overcommit %lu -> %s\n", en, ok ? "ok" : "fail"); fclose(f); }
-        CloseHandle(h); return ok ? 0 : 1;
-    }
-    if (argc > 1 && (strcmp(argv[1], "ts0") == 0 || strcmp(argv[1], "ts1") == 0)) {
-        ULONG en = (argv[1][2] == '1') ? 1 : 0; DWORD ret = 0;
-        BOOL ok = DeviceIoControl(h, 0x222010, &en, sizeof(en), NULL, 0, &ret, NULL);
-        if (f) { fprintf(f, "set_trimskip %lu -> %s\n", en, ok ? "ok" : "fail"); fclose(f); }
-        CloseHandle(h); return ok ? 0 : 1;
-    }
-    if (argc > 1 && (strcmp(argv[1], "wt0") == 0 || strcmp(argv[1], "wt1") == 0)) {
-        ULONG en = (argv[1][2] == '1') ? 1 : 0; DWORD ret = 0;
-        BOOL ok = DeviceIoControl(h, 0x222004, &en, sizeof(en), NULL, 0, &ret, NULL);
-        if (f) { fprintf(f, "set_wt %lu -> %s\n", en, ok ? "ok" : "fail"); fclose(f); }
-        CloseHandle(h); return ok ? 0 : 1;
-    }
-    ZP_STATS s; DWORD ret = 0;
-    BOOL ok = DeviceIoControl(h, 0x222000, NULL, 0, &s, sizeof(s), &ret, NULL);
-    if (f) {
-        if (ok) fprintf(f, "comp_calls=%llu comp_bytes=%llu comp_err=%llu dec_calls=%llu dec_bytes=%llu dec_err=%llu level=%llu ntbase=%llx\n",
+    if (cmd) { CloseHandle(h); return 2; }
+
+    {
+        ZP_STATS s; BOOL ok = DeviceIoControl(h, IOCTL_GET_STATS, NULL, 0, &s, sizeof(s), &ret, NULL);
+        if (ok) {
+            FILE *f = fopen(out, "wb");
+            if (f) {
+                fprintf(f, "comp_calls=%llu comp_bytes=%llu comp_err=%llu dec_calls=%llu dec_bytes=%llu dec_err=%llu level=%llu ntbase=%llx\n",
                         s.c_calls, s.c_bytes, s.c_err, s.d_calls, s.d_bytes, s.d_err, s.level, s.ntbase);
-        if (ok) fprintf(f, "pc_calls=%llu fb_calls=%llu fb_err=%llu last_zerr=%llu last_srcsize=%llu last_src8=%llx last_flags=%llu\n",
+                fprintf(f, "pc_calls=%llu fb_calls=%llu fb_err=%llu last_zerr=%llu last_srcsize=%llu last_src8=%llx last_flags=%llu\n",
                         s.pc_calls, s.fb_calls, s.fb_err, s.last_zerr, s.last_srcsize, s.last_src8, s.last_flags);
-        if (ok) fprintf(f, "ks_old=%llu ks_now=%llu ks_imm=%llx\n", s.ks_old, s.ks_now, s.ks_imm);
-        if (ok) fprintf(f, "trim_calls=%llu trim_q=%llu wt_on=%llu\n", s.trim_calls, s.trim_q, s.wt_on);
-        if (ok) fprintf(f, "ks_clamp=%llx ks_chk=%llx\n", s.ks_clamp, s.ks_chk);
-        if (ok) fprintf(f, "ws_pid=%llu ws_old_min=%llu ws_old_max=%llu ws_flags_old=%llx ks4=%llx\n", s.ws_pid, s.ws_old_min, s.ws_old_max, s.ws_flags_old, s.ks4);
-        if (ok) fprintf(f, "ext_nudge=%llu ext_work=%llu ext_avail=%llu\n", s.ext_nudge, s.ext_work, s.ext_avail);
-        if (ok) fprintf(f, "ext_call=%llu ext_ret=%llx\n", s.ext_call, s.ext_ret);
-        if (ok) fprintf(f, "iea_n=%llu iea0=%llx iea1=%llx iea2=%llx iea3=%llx pfpart=%llx\n", s.iea_n, s.iea0, s.iea1, s.iea2, s.iea3, s.pfpart);
-        if (ok) fprintf(f, "p99c=%lld p998=%lld ep_n=%llu ep_size=%llx ep_idx=%llu ep_e0=%llu ep_e4=%llu\n", s.p99c, s.p998, s.ep_n, s.ep_size, s.ep_idx, s.ep_e0, s.ep_e4);
-        else fprintf(f, "ioctl failed %lu\n", GetLastError());
-        fclose(f);
+                fprintf(f, "ks_old=%llu ks_now=%llu ks_clamp=%llx ks_chk=%llx ks4=%llx trim_skip=%llu\n",
+                        s.ks_old, s.ks_now, s.ks_clamp, s.ks_chk, s.ks4, s.trim_skip);
+                fprintf(f, "ws_pid=%llu ws_old_min=%llu ws_old_max=%llu ws_flags_old=%llx\n",
+                        s.ws_pid, s.ws_old_min, s.ws_old_max, s.ws_flags_old);
+                fclose(f);
+            }
+        } else {
+            char m[64]; sprintf(m, "ioctl failed %lu\n", GetLastError()); write_msg(out, m);
+        }
     }
     CloseHandle(h);
     return 0;
