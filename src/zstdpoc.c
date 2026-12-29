@@ -37,12 +37,15 @@
  *                          and access-bit flags) and tail-jump to the original function
  *                          so the kernel runs aging, lock/attach pairs and epilogue.
  *      zstdctl ts0/ts1/ts2 only flips g_trim_skip - .text is never rewritten at runtime.
- *   4. All .text writes go through wp_write(): CR0.WP is cleared per-CPU inside a
- *      KeIpiGenericCall barrier so every other CPU is parked at IPI_LEVEL while bytes change.
- *   5. The pageable PAGE section holding the SmpDirtyStoreCreate clamp is locked with
- *      MmLockPagableDataSection() before any scan/write and stays locked (DriverUnload is
- *      NULL), so the IPI-level write cannot fault and memory pressure cannot trim the patch
- *      back to the on-disk 0x40000.  Decompression stays at the caller's IRQL (PASSIVE_LEVEL):
+ *   4. All ntoskrnl code/immediate writes go through wp_write(): an MDL writable alias
+ *      (mapped with MdlMappingNoExecute then set to PAGE_READWRITE, SEH-guarded and
+ *      MmIsAddressValid pre-checked per page) written by one CPU inside a KeIpiGenericCall
+ *      barrier while other CPUs park, with CPUID on every core before IPI return.  CR0.WP
+ *      is never touched (safe with CR4.CET=1).
+ *   5. r_clamp (the SmpDirtyStoreCreate clamp, RVA 0xA4565C on this build) lives in the
+ *      pageable PAGE section (0x704000..0xB5E928), while r_chk (0x3E7E1C), r_vspf
+ *      (0x4F6B88) and r_ts (0x2BA760) are in non-pageable .text.  PAGE is locked with
+ *      MmLockPagableDataSection() before scanning/patching and stays locked.  Decompression stays at the caller's IRQL (PASSIVE_LEVEL):
  *      the compressed source is a user-mapped store page in the MemCompression address space
  *      whose pages can be in transition (not resident), so raising IRQL to DISPATCH_LEVEL here
  *      turns an ordinary soft page fault into bugcheck 0xD1.  Slot exhaustion is instead bounded
@@ -407,54 +410,198 @@ static LONG ZcDecompressP(const UCHAR *src, ULONG srcSize, UCHAR *dst, ULONG dst
     return ret;
 }
 
-/* ---------- SMP-safe kernel text write (KeIpiGenericCall barrier + per-CPU CR0.WP) ---------- */
+/* ---------- SMP-safe kernel text write (MDL writable alias + IPI + CPUID, no CR0 change) ----------
+ * Why MDL instead of clearing CR0.WP: with CR4.CET=1 (Control-flow Enforcement Technology
+ * enabled), executing MOV to CR0 with CR0.WP=0 raises #GP(0).  Instead we map the target kernel
+ * pages through an MDL into a writable, non-executable system alias and write through that
+ * alias while other CPUs are parked inside KeIpiGenericCall.  CR0 is never modified, and
+ * KeFlushInstructionCache (not an exported ntoskrnl routine on x64) is never used: every core
+ * executes CPUID once before exiting the IPI callback to serialize instruction fetch.
+ *
+ * SEH under mingw-w64 (why not <excpt.h> __try1):
+ *   MmProbeAndLockPages (and mapping/protection helpers) report failure by raising an exception
+ *   (e.g. STATUS_ACCESS_VIOLATION), not by returning an error status.  mingw's <excpt.h>
+ *   __try1(__C_specific_handler) writes RVA(__C_specific_handler) into SCOPE_TABLE's
+ *   HandlerAddress slot; ntoskrnl's __C_specific_handler treats HandlerAddress != 1
+ *   (EXCEPTION_EXECUTE_HANDLER) as a filter-function RVA to CALL with only two arguments,
+ *   causing recursion / bugcheck.  We therefore emit a small assembly wrapper (zp_seh_call6)
+ *   with a correct MSVC-layout SCOPE_TABLE (ScopeCount=1, Begin, End, HandlerAddress=1,
+ *   JumpTarget=handler).  At least two instructions separate the protected `call *%rax` from
+ *   End so its return address (ControlPc) lies strictly inside [Begin, End).  Results are
+ *   written to the caller's ZP_SEH_CALL struct in memory, so unwinding register restoration
+ *   cannot lose them; zp_seh_call6 returns normally on both success and exception. */
 typedef struct {
-    volatile LONG arrived;
-    volatile LONG turn;      /* 0 = idle, 1 = one CPU is writing, 2 = done */
-    LONG total;
+    void *fn;                    /* +0x00 */
+    ULONG64 a[6];                /* +0x08 .. +0x30 (a[0]..a[5]) */
+    volatile ULONG64 done;       /* +0x38: 1 only if the call returned normally */
+    volatile ULONG64 ret;        /* +0x40: rax return value */
+} ZP_SEH_CALL;
+
+void zp_seh_call6(ZP_SEH_CALL *c);
+__asm__(
+    ".text\n"
+    ".globl zp_seh_call6\n"
+    ".seh_proc zp_seh_call6\n"
+    "zp_seh_call6:\n"
+    "pushq %rsi\n"
+    ".seh_pushreg %rsi\n"
+    "pushq %rdi\n"
+    ".seh_pushreg %rdi\n"
+    "pushq %rbx\n"
+    ".seh_pushreg %rbx\n"
+    "subq $48, %rsp\n"
+    ".seh_stackalloc 48\n"
+    ".seh_endprologue\n"
+    "movq %rcx, %rbx\n"
+    "xorq %rax, %rax\n"
+    "movq %rax, 0x38(%rbx)\n"
+    "movq %rax, 0x40(%rbx)\n"
+    ".seh_handler __C_specific_handler, @except\n"
+    ".seh_handlerdata\n"
+    ".long 1\n"
+    ".rva .Lzp_seh_b, .Lzp_seh_e\n"
+    ".long 1\n"
+    ".rva .Lzp_seh_h\n"
+    ".text\n"
+    ".Lzp_seh_b:\n"
+    "movq 0x28(%rbx), %rax\n"
+    "movq %rax, 0x20(%rsp)\n"
+    "movq 0x30(%rbx), %rax\n"
+    "movq %rax, 0x28(%rsp)\n"
+    "movq 0x08(%rbx), %rcx\n"
+    "movq 0x10(%rbx), %rdx\n"
+    "movq 0x18(%rbx), %r8\n"
+    "movq 0x20(%rbx), %r9\n"
+    "movq 0x00(%rbx), %rax\n"
+    "call *%rax\n"
+    "movq %rax, 0x40(%rbx)\n"
+    "movq $1, 0x38(%rbx)\n"
+    "nop\n"
+    ".Lzp_seh_e:\n"
+    "jmp .Lzp_seh_d\n"
+    ".Lzp_seh_h:\n"
+    "nop\n"
+    ".Lzp_seh_d:\n"
+    "addq $48, %rsp\n"
+    "popq %rbx\n"
+    "popq %rdi\n"
+    "popq %rsi\n"
+    "ret\n"
+    ".seh_endproc\n"
+);
+
+/* Call fn(a0..a5) inside the SEH wrapper.  Returns 1 if fn returned normally (result in *out
+ * when non-NULL), 0 if an exception was caught.  Must run at PASSIVE_LEVEL. */
+static int wp_call_seh(void *fn, ULONG64 a0, ULONG64 a1, ULONG64 a2, ULONG64 a3, ULONG64 a4, ULONG64 a5, ULONG64 *out)
+{
+    ZP_SEH_CALL c;
+    memset(&c, 0, sizeof(c));
+    c.fn = fn;
+    c.a[0] = a0; c.a[1] = a1; c.a[2] = a2; c.a[3] = a3; c.a[4] = a4; c.a[5] = a5;
+    zp_seh_call6(&c);
+    if (out) *out = c.ret;
+    return c.done == 1;
+}
+
+typedef struct {
+    volatile LONG claimed;       /* CAS 0->1 elects the single writing CPU */
+    volatile LONG done;          /* set to 1 by the writer after bytes are stored */
+    void *dst;                   /* writable MDL alias + offset (already mapped & locked) */
     const void *src;
-    void *dst;
     SIZE_T n;
 } ZP_WP_CTX;
 
-static __inline__ ULONG64 zp_read_cr0(VOID) { ULONG64 v; __asm__ volatile("mov %%cr0, %0" : "=r"(v)); return v; }
-static __inline__ VOID zp_write_cr0(ULONG64 v) { __asm__ volatile("mov %0, %%cr0" :: "r"(v) : "memory"); }
+static __inline__ void zp_cpuid_serialise(void)
+{
+    unsigned int a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0) : "memory");
+}
 
 static ULONG_PTR NTAPI wp_ipi_worker(ULONG_PTR arg)
 {
     ZP_WP_CTX *c = (ZP_WP_CTX *)arg;
-    LONG spin = 0;
-    InterlockedIncrement(&c->arrived);
-    while (c->arrived < c->total) {
-        __asm__ volatile("pause");
-        if (++spin > 200000000) break;
-    }
-    if (InterlockedCompareExchange(&c->turn, 1, 0) == 0) {
-        ULONG64 cr0 = zp_read_cr0();
-        zp_write_cr0(cr0 & ~0x10000ULL);
+    if (InterlockedCompareExchange(&c->claimed, 1, 0) == 0) {
+        /* Single writer writes through the resident, writable MDL alias at IPI_LEVEL. */
         memcpy(c->dst, c->src, c->n);
-        zp_write_cr0(cr0);
-        InterlockedExchange(&c->turn, 2);
+        __asm__ volatile("sfence" ::: "memory");
+        InterlockedExchange(&c->done, 1);
     } else {
-        while (c->turn != 2) __asm__ volatile("pause");
+        LONG spin = 0;
+        while (c->done == 0 && spin < 100000000) {
+            __asm__ volatile("pause");
+            spin++;
+        }
     }
+    /* Every core runs CPUID once before leaving the IPI callback. */
+    zp_cpuid_serialise();
     return 0;
 }
-static void wp_write(void *addr, const void *data, size_t n)
+
+/* Bit 31 of the 5th argument (named BugCheckOnFailure in older headers, Flags in this kernel's
+ * MmMapLockedPagesSpecifyCache) is MdlMappingNoExecute; bit 0 (BugCheckOnFailure) stays 0 so
+ * mapping failure returns NULL instead of raising a bugcheck.  Verified in baseline disassembly
+ * (arg5 read at [rsp+0x28] -> bit31 select via sar $0x1f -> NX template index). */
+#define ZP_MDL_MAP_NOEXEC ((ULONG64)0x80000000UL)
+
+static int wp_write(void *addr, const void *data, size_t n)
 {
-    ZP_WP_CTX c;
-    LONG ncpu;
-    if (!n) return;
-    ncpu = (LONG)KeQueryActiveProcessorCount(NULL);
-    if (ncpu <= 1) {
-        ULONG64 cr0 = zp_read_cr0();
-        zp_write_cr0(cr0 & ~0x10000ULL);
-        memcpy(addr, data, n);
-        zp_write_cr0(cr0);
-        return;
+    ULONG64 base, off, span, a, mret = 0;
+    PMDL mdl;
+    PVOID alias = NULL;
+    ZP_WP_CTX w;
+    int ok;
+
+    if (!n) return 1;
+    if (!addr || !data) return 0;
+    if (KeGetCurrentIrql() > APC_LEVEL) return 0;
+    base = (ULONG64)(ULONG_PTR)addr & ~0xFFFULL;
+    off = (ULONG64)(ULONG_PTR)addr - base;
+    if (n > 0x100000 || off + n < off) return 0;
+    span = (off + (ULONG64)n + 0xFFFULL) & ~0xFFFULL;
+    if (!span || span > 0x200000 || span > 0xFFFFFFFFULL) return 0;
+    /* Pre-validate every page of [addr, addr+n) so MmProbeAndLockPages never sees bad VAs. */
+    for (a = base; a - base < span; a += 0x1000) {
+        if (!MmIsAddressValid((PVOID)(ULONG_PTR)a)) return 0;
     }
-    c.arrived = 0; c.turn = 0; c.total = ncpu; c.src = data; c.dst = addr; c.n = n;
-    KeIpiGenericCall(wp_ipi_worker, (ULONG_PTR)&c);
+    if (!MmIsAddressValid((PVOID)((ULONG_PTR)addr + n - 1))) return 0;
+
+    mdl = IoAllocateMdl((PVOID)(ULONG_PTR)base, (ULONG)span, FALSE, FALSE, NULL);
+    if (!mdl) return 0;
+
+    /* 1) Probe & lock pages (SEH-guarded: MmProbeAndLockPages raises on failure). */
+    if (!wp_call_seh((void *)(ULONG_PTR)&MmProbeAndLockPages, (ULONG64)(ULONG_PTR)mdl,
+                     (ULONG64)KernelMode, (ULONG64)IoReadAccess, 0, 0, 0, NULL)) {
+        IoFreeMdl(mdl);
+        return 0;
+    }
+    /* 2) Map system alias with MdlMappingNoExecute (non-executable from creation). */
+    if (!wp_call_seh((void *)(ULONG_PTR)&MmMapLockedPagesSpecifyCache, (ULONG64)(ULONG_PTR)mdl,
+                     (ULONG64)KernelMode, (ULONG64)MmCached, 0,
+                     ZP_MDL_MAP_NOEXEC, (ULONG64)NormalPagePriority, &mret) || !mret) {
+        MmUnlockPages(mdl);
+        IoFreeMdl(mdl);
+        return 0;
+    }
+    alias = (PVOID)(ULONG_PTR)mret;
+    /* 3) Make the alias RW (PAGE_READWRITE has no execute permission -> NX stays set). */
+    if (!wp_call_seh((void *)(ULONG_PTR)&MmProtectMdlSystemAddress, (ULONG64)(ULONG_PTR)mdl,
+                     (ULONG64)PAGE_READWRITE, 0, 0, 0, 0, &mret) || mret != 0) {
+        MmUnmapLockedPages(alias, mdl);
+        MmUnlockPages(mdl);
+        IoFreeMdl(mdl);
+        return 0;
+    }
+
+    /* 4) Write through the writable alias while other CPUs are parked at IPI level. */
+    w.claimed = 0; w.done = 0; w.dst = (UCHAR *)alias + off; w.src = data; w.n = n;
+    KeIpiGenericCall(wp_ipi_worker, (ULONG_PTR)&w);
+    ok = (memcmp(addr, data, n) == 0);
+
+    /* Teardown in strict order: unmap -> unlock -> free. */
+    MmUnmapLockedPages(alias, mdl);
+    MmUnlockPages(mdl);
+    IoFreeMdl(mdl);
+    return ok;
 }
 
 /* ---------- kernel image helpers ---------- */
@@ -557,8 +704,8 @@ static int patch_call(ULONG rva, ULONG expect_rva, void *target)
     old = *(LONG *)(site + 1);
     if ((ULONG64)(site + 5 + old) != (ULONG64)(g_nt + expect_rva)) return -1;
     nw = (LONG)((ULONG64)target - (ULONG64)(site + 5));
-    wp_write(site + 1, &nw, 4);
-    return 1;
+    if (!wp_write(site + 1, &nw, 4)) return 0;
+    return (*(volatile LONG *)(site + 1) == nw) ? 1 : 0;
 }
 
 /* ---------- bounded scanners (PE .text only, page-validity guarded) ---------- */
