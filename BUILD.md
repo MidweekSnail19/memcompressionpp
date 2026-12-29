@@ -83,11 +83,15 @@ The driver is unsigned source. To load it on a test machine:
        reg query HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc /v BootStatus
        zstdctl.exe C:\zstdctl.txt && type C:\zstdctl.txt
 
-   `BootStatus` is `ntbase=... rsds=ok lk=1 f=<sf>/<sc>/<sd>/<sq> ... nd=64 p=111111 ... DONE`
-   (`n` = preallocated CCtx slots, `nd` = preallocated DCtx slots, fixed at 64)
-   when the kernel passed the RSDS build check, the `PAGE` section was locked, all six
-   format-0 codec call sites were found and patched (`p=111111`: fast, dict-fast,
-   decompress, dict-decompress, HC, HC+dict), and the store-size / trim-skip patches were
-   applied. Any failure stops before patching and ends with an explicit token
-   (`RSDS_MISMATCH`, `ABORT_PAGELOCK`, `ABORT_SIG`, `ABORT_CAVE`, `ABORT_DEC`, `ABORT_SMP`,
-   `ABORT_CTX`, `FAIL_PATCH`).
+   `BootStatus` is `ntbase=... rsds=ok lk=1 f=<sf>/<sc>/<sd>/<sq> ... nd=64 p=111111 mode=zstd lz4only=0 rb=0 ks=4 ... DONE`
+   (`n` = preallocated CCtx slots, `nd` = preallocated DCtx slots fixed at 64).  In normal mode all
+   six format-0 codec call sites are active (`p` has six digits in order `fast, dict-fast,
+   decompress, dict-decompress, HC, HC+dict`, each `1` only while that hook is currently installed
+   and active, `0` otherwise).  `LZ4Only` registry mode reports `p=000000 mode=lz4only lz4only=1`
+   with native LZ4 codec and size-limit patches only.  `ABORT_*` / `RSDS_MISMATCH` / `FAIL_CAVE`
+   / `FAIL_PATCH` without `DONE` are returned only when **zero hooks were ever written** (kernel
+   untouched and `PAGE` section unlocked).  Once any hook has been written, `DriverEntry` returns
+   `STATUS_SUCCESS` with `DONE`, keeps the driver, caves and `PAGE` section lock resident, and
+   records any compression rollback (`mode=comp_rb`, `p` decompression bits `1`, compression bits
+   `0`) or incomplete decompression installation (`mode=dec_partial`, compression bits all `0`)
+   in `mode` / `p` / `rb` (see README).

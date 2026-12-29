@@ -20,27 +20,61 @@ the data-structure offsets and global pointers listed in the last row.
 
 | # | site | effect |
 |---|---|---|
-| 1 | Store Manager format-0 codec call sites (6): `LZ4_compress_fast_extState_fastReset`, `RtlLz4CompressDictPrefix`, `RtlLz4HCCompress`, `RtlLz4HCCompressDictPrefix`, `RtlLz4Decompress`, `RtlLz4DecompressDictPrefix` | all routed to zstd 1.6.0 level 1 (`ZcCompress0/P/HC/HCP`, `ZcDecompress0/P`). The two HC branches are intercepted too; `SmGlobals+0x5DC` is left unchanged, so the kernel still selects HC but the requests go through zstd. Pages compressed before the driver was loaded are read back through the original LZ4 (`fb_calls`). A zstd-magic hit that is not a valid zstd frame falls back to LZ4 before failing (`0xC00004E0`); a decompressed length other than 4096 returns `0xC0000102`. |
+| 1 | Store Manager format-0 codec call sites (6): `LZ4_compress_fast_extState_fastReset` (`sf`), `RtlLz4CompressDictPrefix` (`sc`), `RtlLz4Decompress` (`sd`), `RtlLz4DecompressDictPrefix` (`sq`), `RtlLz4HCCompress` (`sh`), `RtlLz4HCCompressDictPrefix` (`shp`) | all routed to zstd 1.6.0 level 1 (`ZcCompress0/P/HC/HCP`, `ZcDecompress0/P`). Both HC branches are intercepted; `SmGlobals+0x5DC` is left unchanged, so the kernel still selects HC but the requests go through zstd. Hooks are installed **decompression first** (`sd`, `sq`) and compression hooks (`sf`, `sc`, `sh`, `shp`) are installed **only if both decompression hooks succeeded**. Pages already in Store (and any pages written while only decompression hooks are active) are read through magic-based dispatch: zstd magic → zstd, otherwise original LZ4 (`g_orig_dec0`/`g_orig_decP`, `fb_calls`); a zstd-magic hit that fails zstd decode also falls back to LZ4 before returning `0xC00004E0`. A zstd decompressed length other than 4096 returns `0xC0000102`. |
 | 2 | `SmPartition +0x8B4`, the `SmpDirtyStoreCreate` clamp immediate, the `SmStStart` check immediate | compressed-store size limit ← `StoreCapMB` (registry, default 128 GB) |
 | 3 | `MiStoreExtendVirtualPagefile` | Virtual Store Paging File cap ← `VspfCapPages` (registry, default 16 GB) |
-| 4 | `MiTrimOrAgeWorkingSet` + `EPROCESS.Flags3 & 0x40000000` (Memory Compression process) → return 0 | trim-skip: the Memory Compression working set is not trimmed. The trampoline checks a driver flag (`g_trim_skip`, default on); `zstdctl ts0`/`ts1` flips the flag and never rewrites `.text` at runtime. |
+| 4 | `MiTrimOrAgeWorkingSet` entry trampoline (optional; installed only in full `zstd` mode) | Filter: `WorkingSetType == 0` (`[m+0xB8] & 0xF`, process working set) AND Memory Compression process (`[m+0x1FC]` = `EPROCESS.Flags3 & 0x40000000`, where `m` is `MMSUPPORT_INSTANCE*` = `EPROCESS+0x400`). Three-state driver flag `g_trim_skip` (**default `0`**): `0` = tail-jump to original (native trim and aging); `1` (`ts1`) = **return 0 immediately, skipping BOTH trim and WSM-path aging** (plus `0x8`/`0x10` access-bit capture/reset and `MiAgeAweRegions`, while non-hook paths like `MiSelfTrim`/`MiForcedTrim` are unaffected); `2` (`ts2`) = **skip trim only, keep aging** — clear trim bits `r8d &= ~0x385` (clears `0x1` trim amount, `0x4` EmptyWS, `0x80` file-pages trim (`MiTrimWorkingSet` mode 4), `0x300` no-steal trim (`0x100`/`0x200`, mode 2), keeping `0x7A` = `0x2`/`0x8`/`0x10`/`0x20`/`0x40` aging and access-bit flags) and tail-jump to the original function so the kernel executes its own `MiAgeWorkingSet`, lock/unlock, attach/detach and epilogue (locks/attaches stay paired, return value is native). `zstdctl ts0`/`ts1`/`ts2` only writes `g_trim_skip`; `.text` is never rewritten at runtime. |
 | — | data offsets tied to the RSDS-validated build: `PspSystemPartition` (`0xFC7EE0`), `SmPartition` (`+0x18`), its store size (`+0x8B4`), the `MiTrimOrAgeWorkingSet` site signature | validated by the RSDS check above |
 
 Compression uses statically allocated, non-paged (`NonPagedPoolNx`) zstd contexts created with
 `ZSTD_initStaticCCtx`/`ZSTD_initStaticDCtx` at load and handed out through a lock-free slot
-bitmap; there is no pool allocation on the compress/decompress path. Decompression runs at the
-**caller's IRQL (PASSIVE_LEVEL)**: the compressed source is a user-mapped store page in the
-`MemCompression` address space whose pages can sit on the transition list (not resident), so
-raising IRQL to `DISPATCH_LEVEL` around `ZSTD_decompressDCtx` turns a normal soft page fault into
-bugcheck `0xD1` (observed and root-caused with WinDbg on an earlier build). Slot exhaustion is
-instead prevented by a fixed pool of **64 preallocated DCtx slots** (~96 KB each, ~5.86 MiB
-non-paged pool) plus a bounded `pause`-retry (up to 2000 tries) in `d_acquire()` that never changes
-IRQL; `slot_miss`/`d_err` still count any final failure. All `.text`
-writes go through a `KeIpiGenericCall` barrier (every other CPU parked at IPI level) with
-per-CPU CR0.WP. The pageable `PAGE` section containing the `SmpDirtyStoreCreate` clamp is
-locked with `MmLockPagableDataSection` before scanning/patching and stays locked, so the
-IPI-level write cannot fault and memory pressure cannot trim the patch back to the on-disk
-`0x40000`.
+bitmap; there is no pool allocation on the compress/decompress path. Decompression stays at the
+**caller's IRQL** (it never raises IRQL): the compressed source is a user-mapped store page view
+in the `MemCompression` address space whose pages can sit on the transition list (not resident),
+so raising IRQL to `DISPATCH_LEVEL` around `ZSTD_decompressDCtx` turns a normal soft page fault
+into bugcheck `0xD1` (observed and root-caused with WinDbg on an earlier build). Before acquiring
+a DCtx slot (`d_acquire()`) and only while `KeGetCurrentIrql() <= APC_LEVEL`, `ZcDecompress0/P`
+pre-touch every page of `src` (4 KB stride plus the last byte) with read-only `volatile` loads so
+non-resident source pages fault in **before** a slot is held. Slot exhaustion is bounded by a
+fixed pool of **64 preallocated DCtx slots** (~96 KB each, ~5.86 MiB non-paged pool) plus a bounded
+`pause`-retry (up to 2000 tries) in `d_acquire()`; `slot_miss`/`d_err` count any final failure.
+
+All ntoskrnl code/immediate writes go through `wp_write()` **via an MDL writable system alias**
+(no CR0 access at all — safe when `CR4.CET=1`, where clearing `CR0.WP` would `#GP(0)`):
+`MmIsAddressValid` is checked on **every** touched page up front, then `MmProbeAndLockPages` →
+`MmMapLockedPagesSpecifyCache` with `MdlMappingNoExecute` (`0x80000000`; bit0 `BugCheckOnFailure`
+= 0 so failure returns `NULL`) → `MmProtectMdlSystemAddress(mdl, PAGE_READWRITE)` (`PAGE_READWRITE`
+is non-executable, so the alias is RW+NX and never executed from). Teardown is strictly
+`MmUnmapLockedPages` → `MmUnlockPages` → `IoFreeMdl`. The write itself runs inside
+`KeIpiGenericCall` (one CPU writes through the alias while other CPUs spin on completion, and
+**every core executes one `CPUID` before exiting the IPI callback** to serialize instruction
+fetch; `KeFlushInstructionCache` is **not exported** by x64 `ntoskrnl.exe` and is not used).
+Because `MmProbeAndLockPages` reports errors by **raising exceptions** rather than returning a
+status, the probe/map/protect calls run inside a small custom SEH wrapper: under mingw-w64 we do
+**not** use `<excpt.h>` `__try1(__C_specific_handler)` (it writes `__C_specific_handler`'s RVA into
+`SCOPE_TABLE.HandlerAddress`, which ntoskrnl `__C_specific_handler` would call as a filter function
+when it is != 1). Instead our assembly wrapper emits a valid MSVC-layout `SCOPE_TABLE` with
+`HandlerAddress = 1` (`EXCEPTION_EXECUTE_HANDLER`) and a `JumpTarget` landing pad, keeps the
+protected `call`'s return address strictly inside `[Begin, End)`, and passes results back in memory.
+
+**Section placement and `PAGE` lock.** On baseline `10.0.26100.10248` the `SmpDirtyStoreCreate`
+clamp immediate `r_clamp` is at RVA **`0xA4565C`**, inside the **pageable `PAGE` section**
+(`0x704000`–`0xB5E928`, `0x60000020`), whereas `r_chk` (`0x3E7E1C`), `r_vspf` (`0x4F6B88`), `r_ts`
+(`0x2BA760`) and both trampoline caves are in **non-pageable `.text`** (`0x200000`–`0x70380D`).
+`MmLockPagableDataSection` locks `PAGE` (`lk=1`) before scanning/patching so the `r_clamp` patch
+cannot fault or silently roll back to `0x40000` on page-in after being discarded.
+
+**Patch order, failure rollback and residency.** Decompression hooks (`sd`, `sq`) are patched
+first, then compression hooks (`sf`, `sc`, `sh`, `shp`) — and only if both decompression hooks
+succeeded. If any compression hook fails, no further compression hooks are installed and every
+installed compression hook is rolled back to its saved original 5 bytes (verified by `memcmp`),
+while the decompression hooks (`ZcDecompress0/P`) **stay installed**: zstd pages already in Store
+still decode via zstd, and new native-LZ4 pages decode via the LZ4 fallback. Once **any** hook has
+ever been written, `DriverEntry` **always returns `STATUS_SUCCESS`**, keeps `DriverUnload = NULL`,
+leaves caves and the driver image resident and keeps `PAGE` locked (`zp_unlock_page()` is only
+called on pre-hook failure exits where **zero** hooks were written). Degraded states are explicit
+in `BootStatus` (`mode=` / `rb=` / `p=`). The overcommit PoC of earlier builds has been removed
+(`g_oc_on = 0`); the commit limit stays stock.
 
 The overcommit PoC of earlier builds has been removed (`g_oc_on = 0`); the commit limit stays
 stock. `DriverUnload` is `NULL` on purpose: unloading while compressed pages reference the zstd
@@ -72,13 +106,21 @@ enables test signing if needed (language-independent check), copies the driver t
 `ImagePath=\SystemRoot\System32\drivers\zstdpoc.sys`) and writes the size parameters
 (`patch_sizes.ps1`, derived from RAM). It does not touch PatchGuard.
 
-`BootStatus` looks like `ntbase=0xfffff... rsds=ok lk=1 f=.../.../.../... n=<cctx> nd=<dctx> p=111111 ... DONE`
-(`nd` is the preallocated DCtx slot count, 64)
-when the `PAGE` section was locked (`lk=1`), all six codec sites were patched (`p` has six
-digits: fast, dict-fast, decompress, dict-decompress, HC, HC+dict; values other than 1 mean
-failed) and the store-size/trim patches were applied. Failures are explicit: `RSDS_MISMATCH`,
-`ABORT_PAGELOCK`, `ABORT_SIG`, `ABORT_CAVE`, `ABORT_DEC`, `ABORT_SMP`, `ABORT_CTX`,
-`FAIL_PATCH`. Any abort after the lock releases the `PAGE` section again.
+`BootStatus` normal-mode example:
+
+```
+ntbase=0xfffff... rsds=ok lk=1 f=0x4ea9d2/0x4ea9c0/0x4eabf5/0x4eabe9 csz=0x12018 dsz=0x176e0 n=16 nd=64 p=111111 mode=zstd lz4only=0 rb=0 ks=4 mb=0x20000 vp=0x400000 ksold=0x0 DONE dev=0x0 sym=0x0
+```
+
+- `rsds=ok`: baseline PDB GUID+Age matched; `lk=1`: `PAGE` section locked.
+- `n` / `nd`: preallocated CCtx / DCtx slot counts (`nd` is fixed at 64; contexts are also allocated in `LZ4Only` mode).
+- `p`: **six digits in fixed order `sf, sc, sd, sq, sh, shp`** indicating hooks **currently active** (`1` = active, `0` = not active). `p=111111` = all six active; `p=000000` = `LZ4Only` (or `FAIL_PATCH` before any hook stuck); `p=001100` = only decompression hooks `sd` and `sq` active (compression rolled back / skipped).
+- `mode`: `zstd` (normal 6-hook mode), `lz4only` (registry `LZ4Only=1`), `comp_rb` (compression hook failure → compression hooks rolled back, decompression hooks kept), `dec_partial` (decompression hooks not both installed → **no** compression hooks installed).
+- `lz4only`: `0` or `1` (`LZ4Only` registry value). `rb`: rollback/status code — `0` = none, `1` = compression hooks rolled back cleanly (bytes verified original, decompression kept), `2` = compression rollback restore verification failed (driver still stays resident and reports it; `p=` shows per-hook state), `3` = store-size patches failed verification and were rolled back. In normal `zstd` mode `rb` may also be `3` while `p=111111` (codec hooks intact, size patches reverted).
+- `ks`: count of active store-size/trim hook sites (`r_clamp`, `r_chk`, `r_vspf` immediates plus `r_ts` trampoline → `4` in normal `zstd` mode with trim trampoline installed, `3` when size patches applied without `r_ts` trampoline such as `LZ4Only` mode, `comp_rb`/`dec_partial` degraded modes, or trim-trampoline write failure). `ksold` is the pre-patch `StoreCapMB` (`SmPartition+0x8B4`).
+- Failure tokens **before any hook is written** (kernel left unpatched, `PAGE` unlocked, `DriverEntry` returns failure): `RSDS_MISMATCH`, `ABORT_PAGELOCK`, `ABORT_SIG`, `ABORT_CAVE`, `ABORT_DEC`, `ABORT_SMP`, `ABORT_CTX`, `FAIL_CAVE`, and `FAIL_PATCH` (only reachable if both decompression `patch_call`s failed **without writing any hook**). Once any hook is written, `DriverEntry` always ends in `DONE` and returns `STATUS_SUCCESS` with explicit `mode`/`rb`/`p` values.
+
+## Uninstall
 
 ## Uninstall
 
@@ -91,12 +133,21 @@ patched until the next reboot.
 
 ## Registry parameters (optional)
 
-`HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters` (read at `DriverEntry`):
+`HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters` (read at `DriverEntry`; defaults apply when a value is absent):
+
+```powershell
+# enable "relax caps only, keep LZ4" control mode (admin PowerShell, then reboot):
+New-Item -Path "HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters" -Force | Out-Null
+Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters" -Name LZ4Only -Type DWord -Value 1
+# back to normal zstd mode (then reboot):
+Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters" -Name LZ4Only -Type DWord -Value 0
+```
 
 | value | meaning | default | `patch_sizes.ps1` rule |
 |---|---|---|---|
 | `StoreCapMB` | per-process compressed-store size, MB | `0x20000` (128 GB) | `clamp(max(128 GB, 16 × RAM), 1 TB)` |
 | `VspfCapPages` | Virtual Store Paging File cap, 4 KB pages | `0x400000` (16 GB) | `round_up_1GB(max(16 GB, 4 × RAM))`, ≤ `0xFFFFFFFE` |
+| `LZ4Only` | DWORD mode switch: `1` = "relax size limits only, still LZ4" (same `.sys` as normal mode, **not** a separate build). Installs **no codec hooks** (`p=000000`, native kernel LZ4 compress and decompress) and **no trim-skip hook**; forces `g_trim_skip=0`; **still preallocates zstd CCtx/DCtx contexts**; still applies `StoreCapMB` / `VspfCapPages` size-limit patches; reports `mode=lz4only lz4only=1` in `BootStatus`. Read only at `DriverEntry` → change requires reboot | `0` | not set by `patch_sizes.ps1` (set manually) |
 
 Lifting `StoreCapMB` costs non-paged pool for the per-store region pointer table
 (`StoreCapMB × 8` pointers × 8 bytes): 8 MB at 128 GB, 32 MB at 512 GB (32 GB RAM),
@@ -106,17 +157,24 @@ Lifting `StoreCapMB` costs non-paged pool for the per-store region pointer table
 
 `zstdctl.exe [outfile]` — read driver counters (default output `C:\zstdctl.txt`):
 `comp_calls/comp_bytes/comp_err` (zstd compress), `dec_calls/dec_bytes/dec_err` (zstd
-decompress), `fb_calls/fb_err` (LZ4 fallback), `slot_miss` (DCtx slot acquire failures),
+decompress), `fb_calls/fb_err` (LZ4 fallback reads), `slot_miss` (DCtx slot acquire failures),
 `hc_calls/hc_dict_calls/hc_err` (HC / HC+dict wrapper calls and errors), `ks_*` (store-size
-patch), `ks4` (first byte at the trim site: `e9` = trampoline installed), `trim_skip` (1 =
-trim-skip on, 0 = off).
+patches), `ks4` (first byte at the trim site: `e9` = trampoline installed, `0` when trim hook not
+installed), `trim_skip` (**`0` = native pass-through (default)**, **`1` = skip trim AND WSM-path
+aging**, **`2` = skip trim only, keep aging**).
 
-Runtime toggles: `zstdctl ts0` / `ts1` (trim-skip off / on). `ws` and `wd <sec>` exist only in
-a driver built with `-DZP_DEBUG_IOCTLS`; the default build rejects them. `wt0/wt1` and
+Runtime toggles: `zstdctl ts0` / `ts1` / `ts2` (sets `g_trim_skip` to 0 / 1 / 2; `.text` is not
+rewritten). Values other than 0/1/2 are rejected by the driver (`STATUS_INVALID_PARAMETER`).
+`ts0/ts1/ts2` fail cleanly when the trim-skip trampoline is not installed (e.g. `LZ4Only` mode or
+`comp_rb` / `dec_partial` degraded modes), leaving `trim_skip` at `0`. `ws` and `wd <sec>` exist
+only in a driver built with `-DZP_DEBUG_IOCTLS`; the default build rejects them. `wt0/wt1` and
 `oc0/oc1` were removed.
 
 The control device `\Device\ZstdPoc` is created with an explicit DACL granting only SYSTEM and
-Administrators full access (SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`).
+Administrators full access (SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`, protected DACL) **and**
+`FILE_DEVICE_SECURE_OPEN` in `IoCreateDevice`, so the same DACL also applies to relative opens of
+the device namespace such as `\\.\ZstdPoc\anything` (non-admin users cannot bypass the ACL via
+a trailing path).
 
 ## Measured results (3 GB VM, Windows 11 26H2)
 
@@ -125,8 +183,11 @@ Administrators full access (SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`).
 All three groups below ran on the **same VM** (VMware, Windows 11 26H2, kernel `10.0.26100.10248`,
 **3 GB RAM = 3071 MB, 8 vCPU**) with the **pagefile enabled** (`AutomaticManagedPagefile=True`,
 commit limit **4350.7 MB** — these runs are **with** a pagefile, not pagefile-less). Pure-zstd runs
-used the build with all six format-0 hooks (`ZSTD` level 1, `SmGlobals+0x5DC` unchanged), 64
-preallocated DCtx slots and decompression at the caller's IRQL (`PASSIVE_LEVEL`). Native LZ4 ran
+used the `bebd117` build with all six format-0 hooks (`ZSTD` level 1, `SmGlobals+0x5DC` unchanged), 64
+preallocated DCtx slots and decompression at the caller's IRQL (`PASSIVE_LEVEL`). **Note on `ts1` in this
+historical table:** at `bebd117` the trim hook returned `0` from `MiTrimOrAgeWorkingSet` on every call for
+Memory Compression, i.e. `ts1` here skipped **both** background trim and WSM-path `MiAgeWorkingSet` aging
+(and access-bit handling); `ts2` did not exist in that build and is **not** represented below. Native LZ4 ran
 with the `zstdpoc` service disabled (`Start=4`) and stock trim behavior. Earlier mixed-build
 numbers (e.g. 134 vs 120 tabs, or zstd + LZ4 HC readback times) were superseded by this same-round
 comparison because those builds still let the kernel's LZ4 HC branches write raw LZ4 pages.
@@ -138,8 +199,8 @@ Conditions were identical for every group:
 - **Read-back workload:** one clean boot per group, execution order `seq1, rand1, seq2, rand2,
   seq3, rand3` of `vmworkload.exe 2048 <seq|rand> <csv> 4000 768 C:\anon_pages.bin` (2048 MB
   working set, 768 MB extra pressure). Pure-zstd `ts0` set `trim_skip=0` (same trim policy as
-  stock native LZ4); `ts1` kept driver default `trim_skip=1` (Memory Compression working set
-  trim skipped).
+  stock native LZ4); `ts1` kept driver default `trim_skip=1` at `bebd117` (Memory Compression working set
+  trim **and** WSM-path aging skipped — see note above).
 - **Edge browser capacity:** a *separate* clean reboot per run (IP + 90 s), `ts0`/`ts1` state
   verified before launch; same scheduled task/script for all groups (`MaxTabs=300`,
   `SettleSec=2` after each tab, 15 s after the first, Edge started with
@@ -193,38 +254,112 @@ For both groups `hc_calls` rose (HC branch active: e.g. `ts0` `hc_calls` 61,953 
 No run crashed or rebooted unexpectedly (zero new BugCheck / Event 41 / minidump records in every
 boot).
 
-**How to read these numbers honestly:**
+**How to read these numbers honestly (with post-hoc A–D corrections):**
 
 - Pure zstd does **not** beat native LZ4 on read-back latency in this pagefile-enabled workload:
-  under the same stock trim policy (`ts0` vs native LZ4), mean read-back is **2.29 vs 1.68 µs/page**
-  (`seq`, +36 %) and **2.91 vs 2.65 µs/page** (`rand`, +10 %), and `seq` p99 is also higher.
-- Under the **same trim policy** (`ts0` vs native LZ4), pure zstd packs the compressed store more
-  tightly (smaller Memory Compression working-set/virtual footprint before read-back) and holds
-  **more Edge tabs before `free<6MB`: 199 vs 143 (+39 %)** in this single pair of runs.
-- `ts1` (trim-skip on) keeps the Memory Compression working set pinned in RAM: under browser
-  pressure it stopped at **135 tabs** (`mc_ws` 714 MB final / 839 MB peak, vs native 1182 / 1171 MB),
-  i.e. avoiding MC working-set trim **hurts** tab capacity under a `free<6MB` stop rule even though
-  it keeps more compressed pages resident. These are single-VM measurements with `n=1` per browser
-  configuration and natural run-to-run variance (e.g. transient `before-read WS` spikes), not a
-  controlled multi-sample distribution.
+  under the same trim policy (`ts0` vs native LZ4), mean read-back is **2.29 vs 1.68 µs/page**
+  (`seq`, +36 %) and **2.91 vs 2.65 µs/page** (`rand`, +10 %), and `seq` p99 is also higher. Do not
+  read any older mixed-build numbers as "pure zstd beats native LZ4 latency".
+- **Do not read the `199 vs 143 (+39 %)` tab counts (or any single-pair `ts0`/`ts1` tab counts) as a
+  proven capacity gain attributable to zstd.** Specific reasons, backed by follow-up 1-second
+  telemetry re-runs on the same binary/parameters:
+  1. **Each browser point is `n = 1` run.** Same binary (`bebd117`), same script and parameters gave
+     `ts1 = 135, ts0 = 199` in one round and `ts1 = 164, ts0 = 214` in a repeat round with a 1-second
+     lightweight sampler attached — drifts of **+29 and +15 tabs** with no driver change.
+  2. **`free<6MB` is a transient single-sample dip, not a steady capacity wall.** The script stops on
+     one `FreePhysicalMemory` sample `< 6 MB` taken once per tab. `FreePhysicalMemory` counts only
+     Free+Zero pages (**excludes Standby**). In the repeat runs, both groups' `free_mb` was `< 6 MB`
+     for ~79 % of all 1-second samples (50–55 of the last 60 seconds!), yet in the per-tab samples
+     **only the final tab** crossed `< 6 MB`: `ts1` dipped to `0.7 MB` at tab 164 and rebounded to
+     **`162.2 MB`** ~1 s later (`final` snapshot, Edge still running); `ts0` dipped to `4.6 MB` at
+     tab 214 and rebounded to **`155.7 MB`** ~1 s later. Commit limit had auto-expanded from
+     4351 MB to ~10.8 GB via pagefile growth, and commit free still held ~809 / 1087 MB at stop.
+  3. **Equal tab numbers are not equal load, and after tab ~100 process packing differs.** In the
+     telemetry re-runs (`ts1` 164 tabs vs `ts0` 214 tabs):
+     - **The first 100 tabs are essentially identical in process count and commit load.** At tab
+       20 / 40 / 60 / 80 / 100 the total Edge process count (`edge_procs`) is **identical**
+       between `ts1` and `ts0` (**28 / 48 / 54 / 59 / 63**), and `commit used` differs by at most
+       18 MB (e.g. tab 100: `5857` vs `5839` MB commit used on `6586`–`6635` MB commit limit).
+     - **After tab ~100 the groups diverge, and `ts0` shows batches of process exits.** At tab 120
+       `edge_procs` is `83` (`ts1`) vs `65` (`ts0`) and commit used is `7113` vs `6016` MB; at
+       tab 160 it is `123` vs `105`. Across the run, step-to-step drops in `edge_procs`
+       (`proc_drops`, count of adjacent per-tab samples where total `msedge.exe` process count
+       decreased — an indirect indicator, since Edge internal TabStrip discard flags and
+       per-command-line `--type=renderer` counts were **not collected**) numbered **9 for `ts0`**
+       (including a batch drop from **108 to 80 processes** between tabs 163→164, and 70→53 at
+       tab 107→108) versus **5 for `ts1`** (all before tab 88). Whether each drop is deliberate
+       renderer consolidation or pressure eviction/restart was not collected.
+     - **At the stopping point the two groups have nearly the same process count and commit
+       usage.** `ts1` stopped at 164 tabs with `edge_procs` **127** and commit used **≈9937 MB**;
+       `ts0` stopped at 214 tabs with `edge_procs` **125** and commit used **≈9702 MB** — about
+       **2 processes** and **~2.4 % commit** apart, despite a 50-tab difference.
+     - **Conclusion:** the tab-count difference largely reflects **how Edge packs tabs into
+       renderer processes**, not a measured difference in memory capacity, so **tab-count
+       differences cannot be treated as capacity differences or attributed directly to zstd**.
+       Renderer-only process counts and Edge's internal tab-discard flags were **not collected**.
+- What **is** established for `ts1` (`trim_skip=1`, skipping both trim and WSM-path aging in that
+  build) from Step-2 counter runs: Memory Compression working set stays resident (`MC WS ≈ MC
+  Virt`, e.g. ~262–285 MB before read vs `ts0` having 118–200 MB `MC Virt − MC WS`), `\Memory\Pages
+  Output/sec` stays `0` during `vmworkload`, and decompression calls increase (`Δdec_calls`
+  **881,977** vs **525,474** across 4 runs, +67.8 %; the 6-run table above shows `1,038,325` vs
+  `534,518`), with higher read-back latency and two large single-page stalls (`405.66 ms` and
+  `281.79 ms`) whose exact in-kernel wait site is **unknown** without stack/ETW capture.
+  **Causal claims remain unproven:** "skipping aging itself caused the slowdown" is a **hypothesis**
+  (no trim-only `ts2` multi-sample result yet — `ts2` was added precisely to test it), and
+  "compression worker throttling" is likewise **unproven speculation** (per-second `comp_calls`
+  rate and worker concurrency were not sampled; `ts1` MC virtual size still grew past 1.29 GB in
+  the browser run, and 4-run total `comp_calls` was slightly higher on `ts1`: 2,668,872 vs 2,513,068).
+
+### Counter semantics correction (`Page Writes/sec` vs `Pages Output/sec`)
+
+Earlier analysis mistakenly compared `Page Writes/sec` with `Pages Output/sec` and inferred from
+their gap that "most moved pages went into in-memory Store/Standby rather than disk". **That
+inference was wrong and is retracted:**
+
+- `\Memory\Page Writes/sec` is a count of **paging write I/O operations per second** (I/O count,
+  not pages — a single I/O may write multiple pages).
+- `\Memory\Pages Output/sec` is a count of **pages written to the paging file(s) on disk per
+  second** (page count per second). **Writing pages into the Memory Compression Store itself is
+  not a paging-file write and is not counted by `Pages Output/sec`.**
+- Because units differ (I/Os vs pages), the numeric ratio between them cannot be used to estimate
+  how many pages went to disk vs stayed in memory. What **is** directly supported by the `ts1`
+  counters is narrower: `ts1` performed a large number of compressions (`comp_calls`/`hc_calls`
+  grew by millions of pages) while `\Memory\Pages Output/sec` was **0.0**, which proves **writing
+  into the compressed Store is not counted by `Pages Output/sec`**; and disk paging-file write
+  activity (along with paging-file `% Usage`) stayed near zero on `ts1` in those runs. Page-level
+  disk-paging volume should be read from page-based counters (and I/O byte counters with file/store
+  attribution caveats), not from `Page Writes/sec` I/O counts.
 
 ## Notes / limitations
 
 - Format-0 (LZ4) path only. Pages compressed by LZ4 before load still decompress via LZ4.
 - The kernel build is validated by RSDS; a different build is refused. The data offsets in
-  the table above remain tied to `10.0.26100.10248`.
+  the table above remain tied to `10.0.26100.10248`. Every code/immediate site itself is located
+  by byte signature with no hard-coded-RVA fallback.
 - **Worst-case decompression stack depth (static estimate):** about **2.3 KB** from the hook
   entry through the deepest zstd 1.6.0 path — `ZcDecompress0` **2296 B**, `ZcDecompressP`
   **2312 B** (sum of saved-register/`sub rsp` frames plus 8-byte call return addresses along
   the longest direct/tail-call path; no `___chkstk_ms` or large local array in that reachable
-  set). The stack pointer low-water mark was **not measured live**.
+  set). The stack pointer low-water mark was **not measured live** (pre-touch adds only a tiny
+  `sink`/loop frame before `d_acquire`).
 - **Trade-off — `PAGE` section lock:** locking the pageable `PAGE` section pins its
-  **~4.36 MB** (`VirtualSize 0x45a928`) in memory for the lifetime of the boot. This removes
-  the IPI-level page-fault race on the `s_clamp` write and prevents memory pressure from
-  trimming the page and silently restoring the on-disk `0x40000` clamp.
-- **Pending verification (not yet done on this build):**
+  **~4.36 MB** (`VirtualSize 0x45a928`) in memory for the lifetime of the boot whenever the
+  driver is resident. `r_clamp` (`0xA4565C`) is in `PAGE`, so this removes page-fault risk on
+  the `PAGE` write and prevents memory pressure from trimming the page and silently restoring
+  the on-disk `0x40000` clamp. (Capacity code `r_chk`/`r_vspf` and `r_ts` are in `.text`.)
+- **PatchGuard / CET / HVCI scope:** PatchGuard is still expected to be disabled (e.g. EfiGuard);
+  writing `.text` via an MDL alias instead of `CR0.WP` avoids the `CR4.CET=1` `#GP(0)` problem
+  with `CR0` writes, but does not hide `.text` modifications from PatchGuard. If HVCI/VBS memory
+  integrity is enabled, hypervisor-enforced code-page read-only protections still apply.
+- **Implemented on this branch (unit-built here; VM verification results are recorded in a separate
+  verification commit):** three-state `ts0`/`ts1`/`ts2` trim hook (default `0`), MDL alias writes with
+  SEH and per-CPU `CPUID` serialization (no `CR0.WP`), `FILE_DEVICE_SECURE_OPEN`, decompression-first
+  patching with compression-only rollback and guaranteed residency after the first hook write,
+  source pre-touch before DCtx slot acquisition, and registry `LZ4Only` mode.
+- **Still pending verification:**
+  - multi-sample, randomized-order fixed-16 GB pagefile 5-group A/B (`native LZ4` / `LZ4Only` /
+    `ts0` / `ts1` / `ts2`) — not yet run on this branch;
   - hour-level soaks (PatchGuard, `0xA`/`0xD1`/`0x12B`, slot exhaustion);
-  - device ACL test from a non-SYSTEM/non-Administrator account;
   - crafted `28 B5 2F FD`-prefixed raw LZ4 page test for the magic-collision fallback;
   - high-core-count (more than 32 logical CPUs / multi-NUMA) and Chinese-locale install script
     / testsigning detection tests.
