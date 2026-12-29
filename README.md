@@ -269,8 +269,7 @@ boot).
   2. **`free<6MB` is a transient single-sample dip, not a steady capacity wall.** The script stops on
      one `FreePhysicalMemory` sample `< 6 MB` taken once per tab. `FreePhysicalMemory` counts only
      Free+Zero pages (**excludes Standby**). In the repeat runs, both groups' `free_mb` was `< 6 MB`
-     for ~79 % of all 1-second samples (50–55 of the last 60 seconds!), yet in the per-tab samples
-     **only the final tab** crossed `< 6 MB`: `ts1` dipped to `0.7 MB` at tab 164 and rebounded to
+     for **78.7 %** (`ts1`: 374/475) and **78.6 %** (`ts0`: 477/607) of all 1-second samples (54 and 52 of the last 60 samples respectively), yet in the per-tab browser script rows **only the final tab** had `free_mb < 6 MB` (1 of 164 and 1 of 214 rows): `ts1` dipped to `0.7 MB` at tab 164 and rebounded to
      **`162.2 MB`** ~1 s later (`final` snapshot, Edge still running); `ts0` dipped to `4.6 MB` at
      tab 214 and rebounded to **`155.7 MB`** ~1 s later. Commit limit had auto-expanded from
      4351 MB to ~10.8 GB via pagefile growth, and commit free still held ~809 / 1087 MB at stop.
@@ -278,8 +277,18 @@ boot).
      telemetry re-runs (`ts1` 164 tabs vs `ts0` 214 tabs):
      - **The first 100 tabs are essentially identical in process count and commit load.** At tab
        20 / 40 / 60 / 80 / 100 the total Edge process count (`edge_procs`) is **identical**
-       between `ts1` and `ts0` (**28 / 48 / 54 / 59 / 63**), and `commit used` differs by at most
-       18 MB (e.g. tab 100: `5857` vs `5839` MB commit used on `6586`–`6635` MB commit limit).
+       between `ts1` and `ts0` (**28 / 48 / 54 / 59 / 63**), and `commit used` (sampler
+       `commit_bytes` in bytes / 1 MiB, aligned to the browser row's millisecond timestamp via
+       nearest-in-time 1 s sample) differs by **10 / 10 / 43 / 29 / 18 MB** — maximum **≤43 MB**,
+       which is **0.74 %–0.78 %** of the ~5.5–5.9 GB commit used at those points (**< 1 %**):
+
+       | Tab | `edge_procs` (`ts1` / `ts0`) | `commit used` MB (`ts1` / `ts0`) | `abs(diff)` MB | `commit limit` MB (`ts1` / `ts0`) |
+       |---:|---:|---:|---:|---:|
+       | 20 | 28 / 28 | 3754 / 3744 | 10 | 4351 / 4351 |
+       | 40 | 48 / 48 | 5527 / 5517 | 10 | 5825 / 5853 |
+       | 60 | 54 / 54 | 5501 / 5458 | 43 | 6382 / 6357 |
+       | 80 | 59 / 59 | 5673 / 5702 | 29 | 6498 / 6438 |
+       | 100 | 63 / 63 | 5857 / 5839 | 18 | 6635 / 6586 |
      - **After tab ~100 the groups diverge, and `ts0` shows batches of process exits.** At tab 120
        `edge_procs` is `83` (`ts1`) vs `65` (`ts0`) and commit used is `7113` vs `6016` MB; at
        tab 160 it is `123` vs `105`. Across the run, step-to-step drops in `edge_procs`
@@ -290,18 +299,22 @@ boot).
        tab 107→108) versus **5 for `ts1`** (all before tab 88). Whether each drop is deliberate
        renderer consolidation or pressure eviction/restart was not collected.
      - **At the stopping point the two groups have nearly the same process count and commit
-       usage.** `ts1` stopped at 164 tabs with `edge_procs` **127** and commit used **≈9937 MB**;
-       `ts0` stopped at 214 tabs with `edge_procs` **125** and commit used **≈9702 MB** — about
-       **2 processes** and **~2.4 % commit** apart, despite a 50-tab difference.
+       usage.** `ts1` stopped at 164 tabs (last browser row: `edge_procs` **127**, `commit_free_mb`
+       **808.8 MB**; nearest 1 s sampler row at `05:36:08.563` `commit_bytes` = **9967 MB** commit
+       used on **10777 MB** commit limit). `ts0` stopped at 214 tabs (last browser row: `edge_procs`
+       **125**, `commit_free_mb` **1087.1 MB**; nearest sampler at `05:50:47.626` `commit_bytes` =
+       **9700 MB** commit used on **10797 MB** commit limit) — the two groups are only **2
+       processes** and **~267 MB (~2.7 %, from the same-instant sampler `commit_bytes`)** apart,
+       despite a 50-tab difference.
      - **Conclusion:** the tab-count difference largely reflects **how Edge packs tabs into
        renderer processes**, not a measured difference in memory capacity, so **tab-count
        differences cannot be treated as capacity differences or attributed directly to zstd**.
        Renderer-only process counts and Edge's internal tab-discard flags were **not collected**.
 - What **is** established for `ts1` (`trim_skip=1`, skipping both trim and WSM-path aging in that
   build) from Step-2 counter runs: Memory Compression working set stays resident (`MC WS ≈ MC
-  Virt`, e.g. ~262–285 MB before read vs `ts0` having 118–200 MB `MC Virt − MC WS`), `\Memory\Pages
+  Virt`, before-read `MC WS` `261.9–284.8 MB` on `ts1` with `MC WS == MC Virt` to 0.1 MB vs `ts0` before-read `MC Virt − MC WS` of `117.5–199.7 MB`), `\Memory\Pages
   Output/sec` stays `0` during `vmworkload`, and decompression calls increase (`Δdec_calls`
-  **881,977** vs **525,474** across 4 runs, +67.8 %; the 6-run table above shows `1,038,325` vs
+  **881,977** vs **525,474** summed over the 4 runs' own pre/post snapshots, +67.8 %; the 6-run table above shows `1,038,325` vs
   `534,518`), with higher read-back latency and two large single-page stalls (`405.66 ms` and
   `281.79 ms`) whose exact in-kernel wait site is **unknown** without stack/ETW capture.
   **Causal claims remain unproven:** "skipping aging itself caused the slowdown" is a **hypothesis**
