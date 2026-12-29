@@ -351,11 +351,50 @@ inference was wrong and is retracted:**
   writing `.text` via an MDL alias instead of `CR0.WP` avoids the `CR4.CET=1` `#GP(0)` problem
   with `CR0` writes, but does not hide `.text` modifications from PatchGuard. If HVCI/VBS memory
   integrity is enabled, hypervisor-enforced code-page read-only protections still apply.
-- **Implemented on this branch (unit-built here; VM verification results are recorded in a separate
-  verification commit):** three-state `ts0`/`ts1`/`ts2` trim hook (default `0`), MDL alias writes with
-  SEH and per-CPU `CPUID` serialization (no `CR0.WP`), `FILE_DEVICE_SECURE_OPEN`, decompression-first
-  patching with compression-only rollback and guaranteed residency after the first hook write,
-  source pre-touch before DCtx slot acquisition, and registry `LZ4Only` mode.
+- **VM-verified on this branch (3 GB / 8 vCPU Win11 26H2 VM, `10.0.26100.10248`, pagefile on
+  (`AutomaticManagedPagefile=True`), built and signed with host test cert, testsigning on):**
+  - *Normal `BootStatus`:* `rsds=ok lk=1 p=111111 mode=zstd lz4only=0 rb=0 ks=4 nd=64 ... DONE
+    dev=0x0 sym=0x0`; `zstdctl` initial `trim_skip=0` (new default), `ks4=e9`, `ks_now=131072`.
+  - *`ts0`/`ts1`/`ts2` toggles:* each returns `set_trimskip N -> ok` and reads back `trim_skip=N`
+    (`0/1/2`) without touching `.text`; direct `DeviceIoControl(IOCTL_SET_TS)` with values `3` and
+    `99` is rejected with `STATUS_INVALID_PARAMETER` (`GetLastError()=87`) leaving `trim_skip`
+    unchanged. Removed commands `wt0`/`oc1` exit with code 2.
+  - *`LZ4Only=1` registry mode (same `.sys`):* `BootStatus` shows `p=000000 mode=lz4only
+    lz4only=1 rb=0 ks=3 ... DONE dev=0x0 sym=0x0` while still reporting allocated contexts
+    (`n=16 nd=64`); `zstdctl ts1` fails (`STATUS_INVALID_DEVICE_REQUEST`) and leaves `trim_skip=0`;
+    `vmworkload` 2048 MB (`seq` and `rand`) gives `bad=0` with `comp_calls`, `hc_calls`, `dec_calls`
+    and `fb_calls` deltas all **0** (100 % native kernel LZ4 compress and decompress).
+  - *Device ACL:* a newly created standard local user (`CheckTokenMembership` Administrators =
+    false, `TokenIsElevated` = 0, verified via `LogonUser` + `CreateProcessAsUser`) gets
+    `CreateFile` = `INVALID_HANDLE_VALUE` with `GetLastError()` = **5 (`ERROR_ACCESS_DENIED`)** on
+    both `\\.\ZstdPoc` and `\\.\ZstdPoc\x`, while Administrator gets a valid handle; the
+    temporary user was deleted after the test.
+  - *Normal zstd workload:* `vmworkload` 2048 MB + 768 MB pressure (`seq` and `rand`) completes
+    with `bad=0`, `dec_err=0`, `fb_err=0`, `slot_miss=0` (`comp_err` counts incompressible pages
+    by design) and `fb_calls` delta = 0.
+  - *Forced hook-failure fault-injection builds (debug-only, compiled outside this repository
+    from an exported source snapshot; no test/diagnostic hooks in this repository):* simulated
+    pre-write failure at `zp_patch_hook` for individual call sites, with real MDL writes and
+    byte-for-byte (`memcmp`) rollback of all compression hooks already installed:
+    | Injected failure | `p` | `mode` | `rb` | Residency & workload |
+    |---|---|---|---|---|
+    | #1 `sf` | `001100` | `comp_rb` | `1` | `STATUS_SUCCESS`, `DONE`, RUNNING; `bad=0`, new pages LZ4 (`d_comp_calls=0`), reads via kept `sd`/`sq` (`fb_err=0`) |
+    | #2 `sc` (after `sf` written) | `001100` | `comp_rb` | `1` | same; `sf` restored byte-identically via MDL `wp_write` |
+    | #6 `shp` (after `sf,sc,sh` written) | `001100` | `comp_rb` | `1` | same; all three prior compression hooks restored byte-identically |
+    | #3 `sd` (`sq` succeeds) | `000100` | `dec_partial` | `0` | `STATUS_SUCCESS`, `DONE`, RUNNING; **zero** compression hooks installed; `bad=0` |
+    | #4 `sq` (`sd` succeeds, symmetric check) | `001000` | `dec_partial` | `0` | `STATUS_SUCCESS`, `DONE`, RUNNING; `bad=0`, retained `sd` serves LZ4 fallback (`fb_err=0`) |
+    All five fault-injection boots recorded **0** new BugCheck event-1001, 0 event-41 and 0 new
+    `.dmp` files, with `dec_err=fb_err=slot_miss=0` (`ks=3`, `ks4=0`, `trim_skip=0` in every degraded mode).
+  - *Pre-existing zstd pages still readable after compression rollback (live rollback test on
+    debug build with debug-only IOCTL, initial `p=111111`):* prefilled 1536 MB of private corpus
+    pages with 512 MB pressure held, compressing **515,396 new zstd pages** (`comp_calls`
+    70,026 → 585,422) and dropping the process working set to **35.8 MB** before any readback.
+    Triggered `zp_rollback_comp_keep_dec()` live (`rb_result=1` — all four compression call sites
+    verified back to original 5 bytes), then read back all **393,216 held pages**: **`bad=0`**,
+    with **`11,013` zstd decompression calls** (`d_dec_calls`) during the post-rollback verify
+    window (proving pre-rollback zstd pages were decoded by the retained `ZcDecompress0`), while
+    a subsequent fresh 1024 MB workload showed `d_zstd_comp=0` (new pages compressed by native LZ4)
+    and `bad=0` (`dec_err=fb_err=slot_miss=0` throughout).
 - **Still pending verification:**
   - multi-sample, randomized-order fixed-16 GB pagefile 5-group A/B (`native LZ4` / `LZ4Only` /
     `ts0` / `ts1` / `ts2`) — not yet run on this branch;
