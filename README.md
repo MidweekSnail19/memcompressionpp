@@ -28,9 +28,14 @@ the data-structure offsets and global pointers listed in the last row.
 
 Compression uses statically allocated, non-paged (`NonPagedPoolNx`) zstd contexts created with
 `ZSTD_initStaticCCtx`/`ZSTD_initStaticDCtx` at load and handed out through a lock-free slot
-bitmap; there is no pool allocation on the compress/decompress path. A decompression holds its
-slot with IRQL raised to `DISPATCH_LEVEL` (when the caller is below it), so a preempted thread
-cannot pin a slot indefinitely; a `slot_miss` counter records any acquire failure. All `.text`
+bitmap; there is no pool allocation on the compress/decompress path. Decompression runs at the
+**caller's IRQL (PASSIVE_LEVEL)**: the compressed source is a user-mapped store page in the
+`MemCompression` address space whose pages can sit on the transition list (not resident), so
+raising IRQL to `DISPATCH_LEVEL` around `ZSTD_decompressDCtx` turns a normal soft page fault into
+bugcheck `0xD1` (observed and root-caused with WinDbg on an earlier build). Slot exhaustion is
+instead prevented by a fixed pool of **64 preallocated DCtx slots** (~96 KB each, ~5.86 MiB
+non-paged pool) plus a bounded `pause`-retry (up to 2000 tries) in `d_acquire()` that never changes
+IRQL; `slot_miss`/`d_err` still count any final failure. All `.text`
 writes go through a `KeIpiGenericCall` barrier (every other CPU parked at IPI level) with
 per-CPU CR0.WP. The pageable `PAGE` section containing the `SmpDirtyStoreCreate` clamp is
 locked with `MmLockPagableDataSection` before scanning/patching and stays locked, so the
@@ -67,7 +72,8 @@ enables test signing if needed (language-independent check), copies the driver t
 `ImagePath=\SystemRoot\System32\drivers\zstdpoc.sys`) and writes the size parameters
 (`patch_sizes.ps1`, derived from RAM). It does not touch PatchGuard.
 
-`BootStatus` looks like `ntbase=0xfffff... rsds=ok lk=1 f=.../.../.../... p=111111 ... DONE`
+`BootStatus` looks like `ntbase=0xfffff... rsds=ok lk=1 f=.../.../.../... n=<cctx> nd=<dctx> p=111111 ... DONE`
+(`nd` is the preallocated DCtx slot count, 64)
 when the `PAGE` section was locked (`lk=1`), all six codec sites were patched (`p` has six
 digits: fast, dict-fast, decompress, dict-decompress, HC, HC+dict; values other than 1 mean
 failed) and the store-size/trim patches were applied. Failures are explicit: `RSDS_MISMATCH`,
@@ -114,37 +120,93 @@ Administrators full access (SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`).
 
 ## Measured results (3 GB VM, Windows 11 26H2)
 
-### Historical results — mixed zstd + LZ4 HC, not pure zstd
+### Same-round comparison: native LZ4 vs pure zstd (`ts0` / `ts1`)
 
-The following numbers were measured with the pre-hardening oc0 build (zstd + ts0). That build
-hooked only four of the six format-0 call sites: the two LZ4 HC branches were still active and
-kept writing raw LZ4 pages into the same store. Therefore these results are **zstd + LZ4 HC
-mixed-run** data, not a pure-zstd comparison, and must not be used to claim the current build's
-store size, browser capacity or latency:
+All three groups below ran on the **same VM** (VMware, Windows 11 26H2, kernel `10.0.26100.10248`,
+**3 GB RAM = 3071 MB, 8 vCPU**) with the **pagefile enabled** (`AutomaticManagedPagefile=True`,
+commit limit **4350.7 MB** — these runs are **with** a pagefile, not pagefile-less). Pure-zstd runs
+used the build with all six format-0 hooks (`ZSTD` level 1, `SmGlobals+0x5DC` unchanged), 64
+preallocated DCtx slots and decompression at the caller's IRQL (`PASSIVE_LEVEL`). Native LZ4 ran
+with the `zstdpoc` service disabled (`Start=4`) and stock trim behavior. Earlier mixed-build
+numbers (e.g. 134 vs 120 tabs, or zstd + LZ4 HC readback times) were superseded by this same-round
+comparison because those builds still let the kernel's LZ4 HC branches write raw LZ4 pages.
 
-- **Compressed store size** (same 1 GB of pages, readback workload): zstd 77–113 MB vs LZ4
-  115–133 MB of store virtual size — zstd compresses ~20–40 % smaller.
-- **Browser test** (Edge, 300-tab cap, EcoQoS disabled): `zstd + ts0` reached **134 tabs** vs
-  **120** for stock LZ4 (stop = physical free < 6 MB in both).
-- **Read-back latency** (no pagefile, all trimmed pages live in the compressed store):
-  zstd **3.23 µs/page** vs LZ4 **2.50 µs/page** (seq), rand 4.38 vs 3.93 — zstd's decompression
-  is slower than LZ4's.
-- Per-page microbenchmark (4 KB pages, user mode): zstd level 1 **626 B/page** vs LZ4 fast
-  **879 B/page**; compress 6.3 vs 2.2 µs/page, decompress 2.3 vs 0.64 µs/page.
+Conditions were identical for every group:
 
-### Current HC-takeover build — pure zstd reference
+- **Startup condition:** after boot, wait for guest IP to come up, then a fixed **90 s** settle
+  before starting; `BootStatus` verified `rsds=ok lk=1 p=111111 nd=64 ... DONE`.
+- **Read-back workload:** one clean boot per group, execution order `seq1, rand1, seq2, rand2,
+  seq3, rand3` of `vmworkload.exe 2048 <seq|rand> <csv> 4000 768 C:\anon_pages.bin` (2048 MB
+  working set, 768 MB extra pressure). Pure-zstd `ts0` set `trim_skip=0` (same trim policy as
+  stock native LZ4); `ts1` kept driver default `trim_skip=1` (Memory Compression working set
+  trim skipped).
+- **Edge browser capacity:** a *separate* clean reboot per run (IP + 90 s), `ts0`/`ts1` state
+  verified before launch; same scheduled task/script for all groups (`MaxTabs=300`,
+  `SettleSec=2` after each tab, 15 s after the first, Edge started with
+  `--disable-features=UseEcoQoSForBackgroundProcess`, stop reason `free<6MB` = physical free
+  `< 6 MB`). Browser numbers are **n = 1 run per configuration**.
 
-On the current build (all six call sites hooked, `SmGlobals+0x5DC` unchanged), a 3 GB / 8 vCPU
-VM run with `vmworkload.exe 2048 seq|rand ... 4000 768` gave:
+#### Read-back latency (`vmworkload`, µs/page) and store size
 
-- startup idle: `comp_calls=24372`, `hc_calls=24372`, `fb_calls=0`, `hc_err=46`;
-- three seq/rand rounds: `fb_calls` stayed **0** in every round; `bad=0`, `dec_err=0`,
-  `fb_err=0`, `slot_miss=0`, `ks_now=131072`;
-- incremental mean compressed bytes/page: **645.8 / 633.2 / 576.4 B/page** for rounds 1–3;
-- read-back mean latency: seq **3.65 / 3.89 / 2.68 µs/page**, rand **3.21 / 2.37 / 3.20 µs/page**.
+`seq` and `rand` values below are listed in run-index order 1 / 2 / 3 within each mode.
 
-These are single-VM reference numbers, not a same-round native-LZ4 comparison. `zstd + ts1`
-(trim-skip ON) has only been exercised on earlier PoC builds, not on this release build.
+| Metric | Native LZ4 (stock) | Pure zstd `ts0` (trim-skip off) | Pure zstd `ts1` (trim-skip on) |
+|---|---|---|---|
+| `seq` mean (µs/page), 3 runs (average) | 2.11 / 1.50 / 1.42 (**1.68**) | 2.56 / 2.76 / 1.54 (**2.29**) | 4.13 / 3.24 / 3.19 (**3.52**) |
+| `seq` p99 (µs/page), 3 runs | 33.1 / 27.0 / 20.4 | 74.6 / 61.7 / 11.7 | 102.1 / 87.8 / 86.5 |
+| `rand` mean (µs/page), 3 runs (average) | 2.85 / 2.54 / 2.57 (**2.65**) | 2.90 / 2.89 / 2.94 (**2.91**) | 4.59 / 4.18 / 3.77 (**4.18**) |
+| `rand` p99 (µs/page), 3 runs | 30.2 / 26.0 / 25.6 | 41.5 / 38.3 / 29.1 | 75.0 / 51.0 / 33.8 |
+| `before-read WS` range (MB, 6 runs) | 0.3–42.3 | 0.3 (all 6 runs) | 0.3–140.2 (`seq1` 140.2, `rand3` 3.1, rest 0.3) |
+| Memory Compression working set before read (MB, range) | 170.3–191.5 | 66.2–143.1 | 251.3–280.4 |
+| Memory Compression virtual size before read (MB, range) | 341.8–407.5 | 240.1–276.9 | 251.2–280.4 |
+| `bad` / `dec_err` / `fb_calls` / `slot_miss` / `fb_err` | `bad=0` | all **0** | all **0** |
+
+#### zstd compress activity during the read-back workload
+
+Per-run deltas between the `zstdctl` snapshots immediately before and after that run
+(`comp_calls` includes all four zstd compress wrappers; `hc_calls` is the subset routed via the
+HC wrappers; pages that zstd cannot compress below capacity increment `comp_err` ~0.05–0.06 % and
+are stored raw by the kernel, which also do not enter `ZcDecompress0`, together with pages
+written out to the pagefile instead of the compressed store).
+
+| Run | `ts0` Δ`comp_calls` | `ts0` B/page (`Δcomp_bytes/Δcomp_calls`) | `ts0` Δ`dec_calls` | `ts1` Δ`comp_calls` | `ts1` B/page | `ts1` Δ`dec_calls` |
+|---|---:|---:|---:|---:|---:|---:|
+| seq1 | 713,284 | 614.8 | 143,779 | 704,587 | 636.9 | 255,739 |
+| rand1 | 591,951 | 565.8 | 99,487 | 621,764 | 577.1 | 170,595 |
+| seq2 | 606,471 | 584.0 | 122,614 | 628,534 | 590.9 | 196,773 |
+| rand2 | 460,028 | 708.9 | 72,699 | 660,824 | 593.4 | 134,934 |
+| seq3 | 373,614 | 829.7 | 34,867 | 602,482 | 576.7 | 170,583 |
+| rand3 | 581,118 | 581.0 | 61,072 | 513,369 | 708.8 | 109,701 |
+| **Total / weighted mean** | **3,326,466** | **631.7 B/page** | **534,518** | **3,731,560** | **611.6 B/page** | **1,038,325** |
+
+For both groups `hc_calls` rose (HC branch active: e.g. `ts0` `hc_calls` 61,953 → 1,569,112),
+`ks_now` stayed `131072`, and `trim_skip` stayed at the configured value throughout.
+
+#### Edge browser capacity
+
+| Group | Final tabs opened | Stop reason | Min free physical during run | Peak MC WS / MC virtual (MB) | `zstdctl` after (errors) |
+|---|---:|---|---:|---|---|
+| Native LZ4 (stock) | **143** | `free<6MB` | 2.3 MB | 1170.7 / 1381.2 | n/a (driver not loaded) |
+| Pure zstd `ts0` | **199** | `free<6MB` | 5.3 MB | 1397.6 / 1571.9 | `fb_calls=0 dec_err=0 slot_miss=0 fb_err=0` |
+| Pure zstd `ts1` | **135** | `free<6MB` | 5.2 MB | 838.9 / 838.9 | `fb_calls=0 dec_err=0 slot_miss=0 fb_err=0` |
+
+No run crashed or rebooted unexpectedly (zero new BugCheck / Event 41 / minidump records in every
+boot).
+
+**How to read these numbers honestly:**
+
+- Pure zstd does **not** beat native LZ4 on read-back latency in this pagefile-enabled workload:
+  under the same stock trim policy (`ts0` vs native LZ4), mean read-back is **2.29 vs 1.68 µs/page**
+  (`seq`, +36 %) and **2.91 vs 2.65 µs/page** (`rand`, +10 %), and `seq` p99 is also higher.
+- Under the **same trim policy** (`ts0` vs native LZ4), pure zstd packs the compressed store more
+  tightly (smaller Memory Compression working-set/virtual footprint before read-back) and holds
+  **more Edge tabs before `free<6MB`: 199 vs 143 (+39 %)** in this single pair of runs.
+- `ts1` (trim-skip on) keeps the Memory Compression working set pinned in RAM: under browser
+  pressure it stopped at **135 tabs** (`mc_ws` 714 MB final / 839 MB peak, vs native 1182 / 1171 MB),
+  i.e. avoiding MC working-set trim **hurts** tab capacity under a `free<6MB` stop rule even though
+  it keeps more compressed pages resident. These are single-VM measurements with `n=1` per browser
+  configuration and natural run-to-run variance (e.g. transient `before-read WS` spikes), not a
+  controlled multi-sample distribution.
 
 ## Notes / limitations
 
@@ -161,8 +223,6 @@ These are single-VM reference numbers, not a same-round native-LZ4 comparison. `
   the IPI-level page-fault race on the `s_clamp` write and prevents memory pressure from
   trimming the page and silently restoring the on-disk `0x40000` clamp.
 - **Pending verification (not yet done on this build):**
-  - same-round native LZ4 control on the latency workload;
-  - browser test with 150+ tabs (300-tab cap) on this hardened build;
   - hour-level soaks (PatchGuard, `0xA`/`0xD1`/`0x12B`, slot exhaustion);
   - device ACL test from a non-SYSTEM/non-Administrator account;
   - crafted `28 B5 2F FD`-prefixed raw LZ4 page test for the magic-collision fallback;

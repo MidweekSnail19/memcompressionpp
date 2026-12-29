@@ -33,8 +33,11 @@
  *   5. The pageable PAGE section holding the SmpDirtyStoreCreate clamp is locked with
  *      MmLockPagableDataSection() before any scan/write and stays locked (DriverUnload is
  *      NULL), so the IPI-level write cannot fault and memory pressure cannot trim the patch
- *      back to the on-disk 0x40000.  Decompression raises IRQL to DISPATCH_LEVEL around the
- *      slot hold (when currently below DISPATCH_LEVEL) so a preempted thread cannot pin a slot.
+ *      back to the on-disk 0x40000.  Decompression stays at the caller's IRQL (PASSIVE_LEVEL):
+ *      the compressed source is a user-mapped store page in the MemCompression address space
+ *      whose pages can be in transition (not resident), so raising IRQL to DISPATCH_LEVEL here
+ *      turns an ordinary soft page fault into bugcheck 0xD1.  Slot exhaustion is instead bounded
+ *      by 64 preallocated DCtx slots plus a bounded pause-retry on acquire (no IRQL change).
  */
 #include <ntifs.h>
 #include <Zydis/Zydis.h>
@@ -167,7 +170,18 @@ static void slot_release(volatile LONG64 *mask, int idx)
 }
 static int c_acquire(void) { return slot_acquire(&g_cmask, g_n_cctx); }
 static void c_release(int idx) { slot_release(&g_cmask, idx); }
-static int d_acquire(void) { return slot_acquire(&g_dmask, g_n_dctx); }
+static int d_acquire(void)
+{
+    int idx = slot_acquire(&g_dmask, g_n_dctx), retry = 0;
+    /* Runs at the caller's IRQL (PASSIVE_LEVEL): spinning with pause never blocks the
+     * current holder from being scheduled and releasing its slot.  No IRQL change. */
+    while (idx < 0 && retry < 2000) {
+        __asm__ volatile("pause");
+        retry++;
+        idx = slot_acquire(&g_dmask, g_n_dctx);
+    }
+    return idx;
+}
 static void d_release(int idx) { slot_release(&g_dmask, idx); }
 
 /* allocate + ZSTD_initStatic* all contexts up front (NonPagedPoolNx, no hot-path allocation) */
@@ -211,7 +225,9 @@ static int zp_init_ctx(void)
     }
     ZSTD_freeCCtxParams(cp);
     cp = NULL;
-    for (i = 0; i < want; i++) {
+    /* DCtx pool is fixed at ZP_SLOTS_MAX (64) preallocated slots to make slot exhaustion
+     * practically unreachable without touching IRQL (64 * ~96 KB = ~5.86 MiB NonPagedPoolNx). */
+    for (i = 0; i < ZP_SLOTS_MAX; i++) {
         ZSTD_DCtx *d;
         mem = (UCHAR *)ExAllocatePoolWithTag(NonPagedPoolNx, g_dctx_size, ZP_TAG);
         if (!mem) goto fail;
@@ -317,19 +333,18 @@ static LONG ZcDecompress0(const UCHAR *src, ULONG srcSize, UCHAR *dst, ULONG dst
 {
     LONG ret;
     if (zstd_magic(src, srcSize)) {
-        size_t r; int idx; KIRQL old_irql = PASSIVE_LEVEL; int raised = 0;
+        size_t r; int idx;
         InterlockedIncrement64(&g_d_calls);
-        if (KeGetCurrentIrql() < DISPATCH_LEVEL) { old_irql = KeRaiseIrqlToDpcLevel(); raised = 1; }
+        /* Keep the caller's IRQL: src is a user-mapped store page in MemCompression's address
+         * space and may span a non-resident (transition) page. */
         idx = d_acquire();
         if (idx < 0) {
             InterlockedIncrement64(&g_d_err);
             InterlockedIncrement64(&g_d_slot_miss);
-            if (raised) KeLowerIrql(old_irql);
             return 0xC000009A;
         }
         r = ZSTD_decompressDCtx(g_dctx[idx], dst, dstSize, src, srcSize);
         d_release(idx);
-        if (raised) KeLowerIrql(old_irql);
         if (!ZSTD_isError(r)) {
             if (r != dstSize) { InterlockedIncrement64(&g_d_err); return 0xC0000102; }
             InterlockedAdd64(&g_d_bytes, (LONG64)r);
@@ -354,19 +369,16 @@ static LONG ZcDecompressP(const UCHAR *src, ULONG srcSize, UCHAR *dst, ULONG dst
 {
     LONG ret;
     if (zstd_magic(src, srcSize)) {
-        size_t r; int idx; KIRQL old_irql = PASSIVE_LEVEL; int raised = 0;
+        size_t r; int idx;
         InterlockedIncrement64(&g_d_calls);
-        if (KeGetCurrentIrql() < DISPATCH_LEVEL) { old_irql = KeRaiseIrqlToDpcLevel(); raised = 1; }
         idx = d_acquire();
         if (idx < 0) {
             InterlockedIncrement64(&g_d_err);
             InterlockedIncrement64(&g_d_slot_miss);
-            if (raised) KeLowerIrql(old_irql);
             return 0xC000009A;
         }
         r = ZSTD_decompressDCtx(g_dctx[idx], dst, dstSize, src, srcSize);
         d_release(idx);
-        if (raised) KeLowerIrql(old_irql);
         if (!ZSTD_isError(r)) {
             if (r != dstSize) { InterlockedIncrement64(&g_d_err); return 0xC0000102; }
             InterlockedAdd64(&g_d_bytes, (LONG64)r);
@@ -900,7 +912,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
 
     /* ---- init static zstd contexts (before any hook can fire) ---- */
     if (!zp_init_ctx()) { zp_unlock_page(); sa(" ABORT_CTX"); write_status(); return STATUS_INSUFFICIENT_RESOURCES; }
-    sa(" csz="); shex((ULONG64)g_cctx_size); sa(" dsz="); shex((ULONG64)g_dctx_size); sa(" n="); snum(g_n_cctx);
+    sa(" csz="); shex((ULONG64)g_cctx_size); sa(" dsz="); shex((ULONG64)g_dctx_size); sa(" n="); snum(g_n_cctx); sa(" nd="); snum(g_n_dctx);
 
     /* ---- phase B: apply patches (all through the SMP-safe wp_write) ---- */
     g_orig_dec0 = (orig_dec0_t)(g_nt + fd);

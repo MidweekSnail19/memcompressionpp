@@ -83,7 +83,8 @@ The driver is unsigned source. To load it on a test machine:
        reg query HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc /v BootStatus
        zstdctl.exe C:\zstdctl.txt && type C:\zstdctl.txt
 
-   `BootStatus` is `ntbase=... rsds=ok lk=1 f=<sf>/<sc>/<sd>/<sq> ... p=111111 ... DONE`
+   `BootStatus` is `ntbase=... rsds=ok lk=1 f=<sf>/<sc>/<sd>/<sq> ... nd=64 p=111111 ... DONE`
+   (`n` = preallocated CCtx slots, `nd` = preallocated DCtx slots, fixed at 64)
    when the kernel passed the RSDS build check, the `PAGE` section was locked, all six
    format-0 codec call sites were found and patched (`p=111111`: fast, dict-fast,
    decompress, dict-decompress, HC, HC+dict), and the store-size / trim-skip patches were
