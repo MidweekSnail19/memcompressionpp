@@ -44,8 +44,13 @@ counts any final slot-acquisition failure.
 All ntoskrnl code/immediate writes go through `wp_write()` **via an MDL writable system alias**
 (no CR0 access at all — safe when `CR4.CET=1`, where clearing `CR0.WP` would `#GP(0)`):
 `MmIsAddressValid` is checked on **every** touched page up front, then `MmProbeAndLockPages` →
-`MmMapLockedPagesSpecifyCache` with `MdlMappingNoExecute` (`0x80000000`; bit0 `BugCheckOnFailure`
-= 0 so failure returns `NULL`) → `MmProtectMdlSystemAddress(mdl, PAGE_READWRITE)` (`PAGE_READWRITE`
+`MmMapLockedPagesSpecifyCache` with **5th argument `BugCheckOnFailure = 0` (`FALSE`)** (mapping
+failure returns `NULL` instead of bugchecking; `wp_write` checks `!mret` and unlocks/frees the
+MDL before touching any alias) and **6th argument `Priority = NormalPagePriority |
+MdlMappingNoExecute` = `16 | 0x40000000` = `0x40000010`** per WDK `wdm.h` (`MdlMappingNoExecute`
+is `0x40000000`; `0x80000000` is `MdlMappingNoWrite`, not `NoExecute`; mingw-w64 `wdm.h` omits the
+`MdlMapping*` macros, so they are defined with `#ifndef` guards and checked by `_Static_assert`)
+→ `MmProtectMdlSystemAddress(mdl, PAGE_READWRITE)` (`PAGE_READWRITE`
 is non-executable, so the alias is RW+NX and never executed from). Teardown is strictly
 `MmUnmapLockedPages` → `MmUnlockPages` → `IoFreeMdl`. The write itself runs inside
 `KeIpiGenericCall` (one CPU writes through the alias while other CPUs spin on completion, and
@@ -72,10 +77,22 @@ succeeded. If any compression hook fails, no further compression hooks are insta
 installed compression hook is rolled back to its saved original 5 bytes (verified by `memcmp`),
 while the decompression hooks (`zstd_page_decompress` and `zstd_page_decompress_dict`) **stay
 installed**: zstd pages already in Store still decode via zstd, and new native-LZ4 pages decode
-via the LZ4 fallback. Once **any** hook has ever been written, `DriverEntry` **always returns
-`STATUS_SUCCESS`**, keeps `DriverUnload = NULL`, leaves caves and the driver image resident and
-keeps `PAGE` locked (`zp_unlock_page()` is only called on pre-hook failure exits where **zero**
-hooks were written). Degraded states are explicit in `BootStatus` via `codec_hooks`, `use_original_lz4`,
+via the LZ4 fallback. `g_any_hook_written` is set to **`1` before** each call-site write
+(`zp_patch_hook`, after pre-write byte checks pass) and before the trim-entry write, and is
+**never cleared**. Once `g_any_hook_written == 1` (any call-site or trim-entry write was
+attempted), `DriverEntry` **always returns `STATUS_SUCCESS`** and stays resident with
+`status=DONE`, `DriverUnload = NULL`, caves and the driver image resident and `PAGE` locked —
+even if a write or post-write verification failed and the subsequent restore also failed
+(pre-write validation failures return `0` before `g_any_hook_written` is set). `zp_apply_store_caps`
+is **never called when neither decompression hook is installed**. Only when `g_any_hook_written`
+is still `0` can the codec path return failure (`status=FAIL_CAVE` or `status=FAIL_PATCH`):
+before returning `STATUS_UNSUCCESSFUL` it restores `cave` to its saved original bytes, frees the
+preallocated context pool (`zp_free_ctx()`), calls `zp_unlock_page()` and leaves **no kernel
+code, size-limit immediate, `SmPartition+0x8B4` or pool-allocation change behind** (`limits=0/3`,
+`prev_store_mb` unchanged, `page_locked=0`). When decompression hooks are installed and store-cap
+application itself fails (`rollback=3`), the driver also stays resident (a write phase ran and
+caps roll back independently); `limits` and `codec_hooks` reflect what is still patched.
+Degraded states are explicit in `BootStatus` via `codec_hooks`, `use_original_lz4`,
 `rollback` and `limits`. The overcommit PoC of earlier builds has been removed; the commit limit
 stays stock. `DriverUnload` is `NULL` on purpose: unloading while compressed pages reference the
 zstd code would bugcheck, so the driver stays loaded until reboot.
@@ -125,9 +142,12 @@ once at `DriverEntry`):
 - `status=DONE`: `DriverEntry` completed and the driver stays resident (`STATUS_SUCCESS`).
   Pre-hook failure codes never carry `DONE` (`KERNEL_BUILD_MISMATCH` when ntoskrnl's CodeView
   RSDS GUID+Age differs, `NT_NOT_FOUND`, `ABORT_PAGELOCK`, `ABORT_SIG`, `ABORT_CAVE`, `ABORT_DEC`,
-  `ABORT_SMP`, `ABORT_CTX`, `FAIL_CAVE`, and `FAIL_PATCH` when zero hooks were ever written).
-  `ABORT_SIG`..`ABORT_CTX`, `FAIL_CAVE` and zero-hook `FAIL_PATCH` call `zp_unlock_page()` to release
-  the `PAGE` lock; `NT_NOT_FOUND`, `KERNEL_BUILD_MISMATCH` and `ABORT_PAGELOCK` exit before `PAGE`
+  `ABORT_SMP`, `ABORT_CTX`, `FAIL_CAVE`, and `FAIL_PATCH` when `g_any_hook_written` is still `0`
+  — i.e. zero call-site and zero trim-entry writes were ever attempted).
+  `ABORT_SIG`..`ABORT_CTX`, `FAIL_CAVE` and zero-attempt `FAIL_PATCH` call `zp_unlock_page()` to release
+  the `PAGE` lock (`ABORT_CTX`, `FAIL_CAVE` and `FAIL_PATCH` also free the preallocated context
+  pool; `FAIL_CAVE` and `FAIL_PATCH` restore `cave` original bytes first); `NT_NOT_FOUND`,
+  `KERNEL_BUILD_MISMATCH` and `ABORT_PAGELOCK` exit before `PAGE`
   is locked. All ten report `page_locked=0` and `DriverEntry` returns an error status.
 - `kernel_match=ok`: RSDS GUID+Age matched. `page_locked` is always the second field right after `status=` (emitted once from the live PAGE lock state); `page_locked=1` means `PAGE` is still locked.
 - `site_rvas`: located call-site RVAs `site_compress_fast_reset` / `site_compress_dict_prefix` /
@@ -149,7 +169,8 @@ once at `DriverEntry`):
 - `use_original_lz4`: `0` or `1` (`UseOriginalLz4` registry DWORD read at boot).
 - `rollback`: `0` = none; `1` = compression hooks rolled back cleanly (original 5 bytes verified,
   decompression hooks kept); `2` = compression rollback restore verification failed; `3` =
-  store-size patches failed verification and were rolled back (`limits=0/3`).
+  store-size patches failed verification and a rollback was attempted (`limits` still counts
+  any site whose bytes differ from original after rollback, so `0/3` when all three reverted).
 - `max_store_mb` / `max_vspf_pages`: configured limits in decimal; `prev_store_mb`: recorded
   pre-patch `SmPartition+0x8B4` value.
 - `device_status` / `symlink_status`: NTSTATUS of `IoCreateDevice` / `IoCreateSymbolicLink`
@@ -490,7 +511,7 @@ interfaces and identifiers were renamed:
 | `BootStatus` field | `csz` / `dsz` | `cctx_bytes` / `dctx_bytes` |
 | `BootStatus` field | `p=111111` (6-bit per-hook bitmap, order `sf,sc,sd,sq,sh,shp`) | `codec_hooks=6/6` (**count** of active codec hooks out of 6 — not a per-site bitmap; `codec_hooks=2/6` = only the 2 decompression hooks active) |
 | `BootStatus` field | `ks` (combined count of size + trim sites, 3 or 4) | split into `limits=N/3` (size-limit immediates) and `trim_hook=0/1` |
-| `BootStatus` field | `mode` / `lz4only` | `use_original_lz4` (`0`/`1`) + `trim_mode` + `codec_hooks` (`mode=lz4only` → `use_original_lz4=1`; `mode=comp_rb` → `rollback=1` with `codec_hooks=2/6`; `mode=dec_partial` → `rollback=0`, `trim_hook=0` with `codec_hooks=1/6` (`status=DONE`) when one decompression hook remained, or `codec_hooks=0/6` with `status=FAIL_PATCH` and `DriverEntry` failure when none were written) |
+| `BootStatus` field | `mode` / `lz4only` | `use_original_lz4` (`0`/`1`) + `trim_mode` + `codec_hooks` (`mode=lz4only` → `use_original_lz4=1`; `mode=comp_rb` → `rollback=1` with `codec_hooks=2/6`; `mode=dec_partial` → `rollback=0`, `trim_hook=0` with `codec_hooks=1/6` (`status=DONE`) when one decompression hook remained, or `codec_hooks=0/6` with `status=FAIL_PATCH` and `DriverEntry` failure when no call-site or trim-entry write was ever attempted (`g_any_hook_written=0`)) |
 | `BootStatus` field | `rb` | `rollback` |
 | `BootStatus` field | `mb` / `vp` (hex) | `max_store_mb` / `max_vspf_pages` (decimal) |
 | `BootStatus` field | `ksold` | `prev_store_mb` (decimal) |

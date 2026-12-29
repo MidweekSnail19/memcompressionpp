@@ -21,8 +21,9 @@
  *      compression hooks are installed only if BOTH decompression hooks succeeded, and on
  *      compression failure installed compression hooks are rolled back while decompression
  *      hooks stay installed (Store already holding zstd pages stays readable).
- *      Once ANY hook has been written DriverEntry returns STATUS_SUCCESS and stays resident
- *      with PAGE locked (DriverUnload = NULL).
+ *      Once a hook write has been attempted (g_any_hook_written is set to 1 immediately before
+ *      writing a call site or trim entry and is never cleared), DriverEntry returns STATUS_SUCCESS
+ *      and stays resident with PAGE locked (DriverUnload = NULL).
  *      All zstd contexts are static (ZSTD_initStaticCCtx/DCtx, NonPagedPoolNx) and are handed
  *      out through a lock-free slot bitmap: no pool allocation on the compress/decompress path.
  *   2. Compressed-store size limits (HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters):
@@ -46,8 +47,10 @@
  *      zstdctl mode normal / zstdctl mode keep-in-ram only flips g_mc_trim_mode (boot default is
  *      normal = 0) - .text is never rewritten at runtime.
  *   4. All ntoskrnl code/immediate writes go through wp_write(): an MDL writable alias
- *      (mapped with MdlMappingNoExecute then set to PAGE_READWRITE, SEH-guarded and
- *      MmIsAddressValid pre-checked per page) written by one CPU inside a KeIpiGenericCall
+ *      (MmMapLockedPagesSpecifyCache with BugCheckOnFailure=0 (5th arg, FALSE -> returns NULL
+ *      on mapping failure instead of bugchecking) and Priority=NormalPagePriority |
+ *      MdlMappingNoExecute (6th arg, 0x40000010), then set to PAGE_READWRITE which keeps NX,
+ *      SEH-guarded and MmIsAddressValid pre-checked per page) written by one CPU inside a KeIpiGenericCall
  *      barrier while other CPUs park, with CPUID on every core before IPI return.  CR0.WP
  *      is never touched (safe with CR4.CET=1).
  *   5. r_clamp (the SmpDirtyStoreCreate clamp, RVA 0xA4565C on this build) lives in the
@@ -89,6 +92,8 @@ static const UCHAR g_rsds_want[20] = {
 /* static zstd contexts handed out by lock-free bitmaps (bit i set = slot busy) */
 static ZSTD_CCtx *g_cctx[ZP_SLOTS_MAX];
 static ZSTD_DCtx *g_dctx[ZP_SLOTS_MAX];
+static UCHAR *g_cctx_buf[ZP_SLOTS_MAX];    /* raw pool bases (g_cctx[i] points inside g_cctx_buf[i]) */
+static UCHAR *g_dctx_buf[ZP_SLOTS_MAX];    /* freed by zp_free_ctx() on failure exits only */
 static volatile LONG64 g_cmask = 0, g_dmask = 0;
 static int g_n_cctx = 0, g_n_dctx = 0;
 static size_t g_cctx_size = 0, g_dctx_size = 0;
@@ -204,6 +209,22 @@ static int d_acquire(void)
 }
 static void d_release(int idx) { slot_release(&g_dmask, idx); }
 
+/* Free raw context pool buffers.  Called ONLY on paths that never wrote any hook and fail
+ * DriverEntry (driver image unloads, so keeping pool allocations would leak non-paged pool)
+ * or on zp_init_ctx failure.  Never called once the driver stays resident. */
+static void zp_free_ctx(void)
+{
+    int i;
+    for (i = 0; i < ZP_SLOTS_MAX; i++) {
+        if (g_cctx_buf[i]) { ExFreePoolWithTag(g_cctx_buf[i], ZP_TAG); g_cctx_buf[i] = NULL; }
+        if (g_dctx_buf[i]) { ExFreePoolWithTag(g_dctx_buf[i], ZP_TAG); g_dctx_buf[i] = NULL; }
+        g_cctx[i] = NULL;
+        g_dctx[i] = NULL;
+    }
+    g_cmask = 0;
+    g_dmask = 0;
+}
+
 /* allocate + ZSTD_initStatic* all contexts up front (NonPagedPoolNx, no hot-path allocation) */
 static int zp_init_ctx(void)
 {
@@ -238,6 +259,7 @@ static int zp_init_ctx(void)
         ZSTD_CCtx *c;
         mem = (UCHAR *)ExAllocatePoolWithTag(NonPagedPoolNx, g_cctx_size, ZP_TAG);
         if (!mem) goto fail;
+        g_cctx_buf[i] = mem;
         c = ZSTD_initStaticCCtx(mem, g_cctx_size);
         if (!c) goto fail;
         if (ZSTD_isError(ZSTD_CCtx_setParametersUsingCCtxParams(c, cp))) goto fail;
@@ -251,6 +273,7 @@ static int zp_init_ctx(void)
         ZSTD_DCtx *d;
         mem = (UCHAR *)ExAllocatePoolWithTag(NonPagedPoolNx, g_dctx_size, ZP_TAG);
         if (!mem) goto fail;
+        g_dctx_buf[i] = mem;
         d = ZSTD_initStaticDCtx(mem, g_dctx_size);
         if (!d) goto fail;
         g_dctx[g_n_dctx++] = d;
@@ -258,6 +281,7 @@ static int zp_init_ctx(void)
     return 1;
 fail:
     if (cp) ZSTD_freeCCtxParams(cp);
+    zp_free_ctx();
     return 0;
 }
 
@@ -564,11 +588,22 @@ static ULONG_PTR NTAPI wp_ipi_worker(ULONG_PTR arg)
     return 0;
 }
 
-/* Bit 31 of the 5th argument (named BugCheckOnFailure in older headers, Flags in this kernel's
- * MmMapLockedPagesSpecifyCache) is MdlMappingNoExecute; bit 0 (BugCheckOnFailure) stays 0 so
- * mapping failure returns NULL instead of raising a bugcheck.  Verified in baseline disassembly
- * (arg5 read at [rsp+0x28] -> bit31 select via sar $0x1f -> NX template index). */
-#define ZP_MDL_MAP_NOEXEC ((ULONG64)0x80000000UL)
+/* WDK wdm.h flags for the 6th parameter (Priority) of MmMapLockedPagesSpecifyCache:
+ *   MdlMappingNoWrite   = 0x80000000 (read-only mapping)
+ *   MdlMappingNoExecute = 0x40000000 (non-executable mapping; NOT 0x80000000)
+ *   MM_PAGE_PRIORITY: LowPagePriority = 0, NormalPagePriority = 16, HighPagePriority = 32
+ * wdm.h prototype (also in MS docs for wdm.h):
+ *   MmMapLockedPagesSpecifyCache(PMDL, KPROCESSOR_MODE, MEMORY_CACHING_TYPE,
+ *                                PVOID BaseAddress, ULONG BugCheckOnFailure, MM_PAGE_PRIORITY Priority)
+ * mingw-w64 wdm.h declares NormalPagePriority (= 16) but omits MdlMapping* macros. */
+#ifndef MdlMappingNoWrite
+#define MdlMappingNoWrite   0x80000000UL
+#endif
+#ifndef MdlMappingNoExecute
+#define MdlMappingNoExecute 0x40000000UL
+#endif
+_Static_assert(MdlMappingNoExecute == 0x40000000UL, "WDK MdlMappingNoExecute must be 0x40000000");
+_Static_assert(MdlMappingNoWrite == 0x80000000UL, "WDK MdlMappingNoWrite must be 0x80000000");
 
 static int wp_write(void *addr, const void *data, size_t n)
 {
@@ -601,10 +636,12 @@ static int wp_write(void *addr, const void *data, size_t n)
         IoFreeMdl(mdl);
         return 0;
     }
-    /* 2) Map system alias with MdlMappingNoExecute (non-executable from creation). */
+    /* 2) Map system alias with BugCheckOnFailure = 0 (5th arg, FALSE -> returns NULL on failure,
+     *    never bugchecks) and Priority = NormalPagePriority | MdlMappingNoExecute (6th arg,
+     *    NX set from creation).  NULL return is checked before any use of the alias. */
     if (!wp_call_seh((void *)(ULONG_PTR)&MmMapLockedPagesSpecifyCache, (ULONG64)(ULONG_PTR)mdl,
                      (ULONG64)KernelMode, (ULONG64)MmCached, 0,
-                     ZP_MDL_MAP_NOEXEC, (ULONG64)NormalPagePriority, &mret) || !mret) {
+                     0UL, (ULONG64)((ULONG)NormalPagePriority | (ULONG)MdlMappingNoExecute), &mret) || !mret) {
         MmUnlockPages(mdl);
         IoFreeMdl(mdl);
         return 0;
@@ -691,7 +728,7 @@ static PVOID zp_lock_page(void)
     if (h) g_page_lock = h;
     return h;
 }
-/* Only called on failure exits where NO hook was ever written (g_any_hook_written == 0).
+/* Only called on failure exits where NO hook write was ever attempted (g_any_hook_written == 0).
  * Once resident, PAGE stays locked because r_clamp (RVA 0xA4565C) is inside PAGE. */
 static void zp_unlock_page(void)
 {
@@ -743,24 +780,32 @@ typedef struct {
 } ZP_CALL_HOOK;
 
 static ZP_CALL_HOOK g_hk[6];
-static volatile LONG g_any_hook_written = 0;  /* set on first verified hook write; never cleared */
+static volatile LONG g_any_hook_written = 0;  /* set before a call-site or trim-entry write attempt; never cleared */
 static UCHAR g_ts_orig5[5];
 static int g_ts_orig_saved = 0;
 
-/* Restore a single patched call site to its exact original 5 bytes (verified). */
+/* Restore a single patched call site to its exact original 5 bytes (verified).
+ * Only called for hooks whose orig5 was saved (which implies g_any_hook_written == 1 already). */
 static int zp_restore_hook(int idx)
 {
     ZP_CALL_HOOK *h = &g_hk[idx];
+    LONG cur_rel, orig_rel;
     if (!h->orig_saved) { h->active = 0; return 1; }
     if (memcmp(g_nt + h->rva, h->orig5, 5) != 0) wp_write(g_nt + h->rva, h->orig5, 5);
     if (memcmp(g_nt + h->rva, h->orig5, 5) == 0) { h->active = 0; return 1; }
-    /* Still differs from original; active reflects whether our hook target is still present. */
-    h->active = (*(volatile LONG *)(g_nt + h->rva + 1) != *(const LONG *)(h->orig5 + 1)) ? 1 : 0;
+    /* Restore failed: active reflects whether the site still differs from original (our hook
+     * may still be live in ntoskrnl).  Driver stays resident so any live trampoline stays valid. */
+    memcpy(&cur_rel, g_nt + h->rva + 1, 4);
+    memcpy(&orig_rel, h->orig5 + 1, 4);
+    h->active = (cur_rel != orig_rel) ? 1 : 0;
     return 0;
 }
 
 /* Install one call site (4-byte rel32 rewrite on an E8 call) and verify read-back.
- * On any write/read-back failure, attempts to restore original bytes and leaves active=0. */
+ * Pre-write validation failures return 0 BEFORE g_any_hook_written is touched and before wp_write.
+ * g_any_hook_written is set to 1 BEFORE the wp_write attempt and never cleared: on any write or
+ * read-back failure, attempts to restore original bytes and returns 0 with h->active reflecting
+ * the actual kernel bytes; DriverEntry will stay resident and return STATUS_SUCCESS. */
 static int zp_patch_hook(int idx, void *target)
 {
     ZP_CALL_HOOK *h = &g_hk[idx];
@@ -773,12 +818,12 @@ static int zp_patch_hook(int idx, void *target)
     memcpy(h->orig5, site, 5);
     h->orig_saved = 1;
     nw = (LONG)((ULONG64)target - (ULONG64)(site + 5));
+    g_any_hook_written = 1;      /* before the write attempt: once attempted, never unload */
     if (!wp_write(site + 1, &nw, 4) || *(volatile LONG *)(site + 1) != nw || site[0] != 0xE8) {
         zp_restore_hook(idx);
         return 0;
     }
     h->active = 1;
-    g_any_hook_written = 1;      /* a hook now exists in ntoskrnl: DriverEntry must stay resident */
     return 1;
 }
 
@@ -1128,7 +1173,9 @@ static VOID zp_read_params(VOID) {
 /* Apply the store capacity relaxation patches (r_clamp, r_chk, r_vspf immediates via wp_write
  * and SmPartition+0x8B4 store cap in non-paged pool), backing up and verifying each and rolling
  * back all four to their original values if any write fails verification.  On success sets
- * g_rva_ks_clamp / g_rva_ks_chk / g_rva_vspf to their RVAs and returns 1; on rollback returns 0. */
+ * g_rva_ks_clamp / g_rva_ks_chk / g_rva_vspf to their RVAs and returns 1; on rollback returns 0
+ * with each rva variable kept non-zero only if that site still differs from original after the
+ * rollback attempt (so limits=N/3 never understates sites still modified in the kernel). */
 static int zp_apply_store_caps(ULONG r_clamp, ULONG r_chk, ULONG r_vspf, UCHAR *smp)
 {
     ULONG nv = g_store_cap_mb * 8;
@@ -1169,7 +1216,9 @@ static int zp_apply_store_caps(ULONG r_clamp, ULONG r_chk, ULONG r_vspf, UCHAR *
         if (c3 || memcmp(g_nt + r_vspf, orig_vspf, 7) != 0) wp_write(g_nt + r_vspf, orig_vspf, 7);
         if (c2 || memcmp(g_nt + r_chk + 3, orig_chk, 4) != 0) wp_write(g_nt + r_chk + 3, orig_chk, 4);
         if (c1 || memcmp(g_nt + r_clamp + 1, orig_clamp, 4) != 0) wp_write(g_nt + r_clamp + 1, orig_clamp, 4);
-        g_rva_ks_clamp = 0; g_rva_ks_chk = 0; g_rva_vspf = 0;
+        g_rva_ks_clamp = (memcmp(g_nt + r_clamp + 1, orig_clamp, 4) != 0) ? r_clamp : 0;
+        g_rva_ks_chk   = (memcmp(g_nt + r_chk + 3, orig_chk, 4) != 0) ? r_chk : 0;
+        g_rva_vspf     = (memcmp(g_nt + r_vspf, orig_vspf, 7) != 0) ? r_vspf : 0;
         return 0;
     }
     return 1;
@@ -1203,6 +1252,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     ULONG site_compress_hc = 0, site_compress_hc_dict_prefix = 0;
     ULONG r_ts = 0, r_clamp = 0, r_chk = 0, r_vspf = 0;
     UCHAR *cave = NULL, *cave_ts = NULL;
+    UCHAR orig_cave[96];
     UCHAR *psp = NULL, *smp = NULL;
     int ok_dec;
     UNREFERENCED_PARAMETER(RegistryPath);
@@ -1304,7 +1354,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     }
 
     /* ---- init static zstd contexts (before any hook can fire; also done in UseOriginalLz4 mode) ---- */
-    if (!zp_init_ctx()) { zp_unlock_page(); set_code("ABORT_CTX"); write_status(); return STATUS_INSUFFICIENT_RESOURCES; }
+    if (!zp_init_ctx()) { zp_free_ctx(); zp_unlock_page(); set_code("ABORT_CTX"); write_status(); return STATUS_INSUFFICIENT_RESOURCES; }
     sa(" cctx="); snum(g_n_cctx); sa(" dctx="); snum(g_n_dctx);
     sa(" cctx_bytes="); shex((ULONG64)g_cctx_size); sa(" dctx_bytes="); shex((ULONG64)g_dctx_size);
 
@@ -1314,10 +1364,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
        - Never install compression hooks unless BOTH decompression hooks are active.
        - On compression hook failure, stop installing further compression hooks, roll back
          already-installed compression hooks to LZ4 and KEEP decompression hooks active.
-       - As soon as ANY hook has been written (g_any_hook_written == 1) DriverEntry MUST
-         return STATUS_SUCCESS so this driver image and its caves remain resident;
-         zp_unlock_page() is never called on such paths (PAGE stays locked while resident).
-       - Only paths that never wrote any hook may return failure. */
+       - g_any_hook_written is set to 1 BEFORE any call-site or trim-entry write attempt and is
+         NEVER cleared.  Once g_any_hook_written == 1, DriverEntry MUST stay resident with PAGE
+         locked and return STATUS_SUCCESS (even if write verification or restore fails).
+       - Never call zp_apply_store_caps when neither decompression hook is installed.
+       - Only when g_any_hook_written == 0 may DriverEntry return failure, and only after
+         leaving ZERO kernel modifications (cave padding restored, caps and SmPartition
+         untouched, context pool freed, PAGE unlocked). */
     g_orig_dec0 = (orig_dec0_t)(g_nt + fn_decompress);
     g_orig_decP = (orig_decP_t)(g_nt + fn_decompress_dict_prefix);
     g_hk[0].rva = site_compress_fast_reset; g_hk[0].expect_rva = fn_compress_fast_reset;  g_hk[0].cave_off = 0;    /* #1 zstd_compress */
@@ -1345,6 +1398,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     /* Codec cave thunks are data only until a call site jumps to them. */
     {
         UCHAR tbuf[96];
+        memcpy(orig_cave, cave, sizeof(orig_cave));
         memset(tbuf, 0xCC, sizeof(tbuf));
         put_abs_jmp(tbuf + 0, (ULONG64)&zstd_compress);
         put_abs_jmp(tbuf + 16, (ULONG64)&zstd_compress_dict);
@@ -1353,8 +1407,15 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         put_abs_jmp(tbuf + 64, (ULONG64)&zstd_compress_hc);
         put_abs_jmp(tbuf + 80, (ULONG64)&zstd_compress_hc_dict);
         if (!wp_write(cave, tbuf, sizeof(tbuf))) {
-            /* Still zero hooks written anywhere. */
-            zp_unlock_page(); set_code("FAIL_CAVE"); write_status(); return STATUS_UNSUCCESSFUL;
+            /* g_any_hook_written == 0: zero call sites and zero trim-entry writes attempted. */
+            if (memcmp(cave, orig_cave, sizeof(orig_cave)) != 0) wp_write(cave, orig_cave, sizeof(orig_cave));
+            zp_free_ctx();
+            zp_unlock_page();
+            set_code("FAIL_CAVE");
+            sa_hook_fields(0);
+            sa_size_fields();
+            write_status();
+            return STATUS_UNSUCCESSFUL;
         }
     }
 
@@ -1397,12 +1458,15 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
                 memcpy(g_ts_orig5, g_nt + r_ts, 5);
                 g_ts_orig_saved = 1;
                 j4[0] = 0xE9; memcpy(j4 + 1, &rel, 4);
+                g_any_hook_written = 1;   /* before the trim entry write attempt; never cleared */
                 if (wp_write(g_nt + r_ts, j4, 5) && g_nt[r_ts] == 0xE9 && *(volatile LONG *)(g_nt + r_ts + 1) == rel) {
                     g_ts_rva = r_ts; g_ts_cave = cave_ts;
-                    g_any_hook_written = 1;
                 } else {
                     if (memcmp(g_nt + r_ts, g_ts_orig5, 5) != 0) wp_write(g_nt + r_ts, g_ts_orig5, 5);
-                    g_ts_orig_saved = 0; g_ts_rva = 0; g_ts_cave = NULL; g_mc_trim_mode = 0;
+                    g_ts_orig_saved = (memcmp(g_nt + r_ts, g_ts_orig5, 5) == 0) ? 0 : 1;
+                    /* Even if the E9 stayed in ntoskrnl, cave_ts reads g_mc_trim_mode == 0 and
+                     * tail-jumps to r_ts+5; driver stays resident so cave_ts never unmaps. */
+                    g_ts_rva = 0; g_ts_cave = NULL; g_mc_trim_mode = 0;
                 }
             } else {
                 g_mc_trim_mode = 0;
@@ -1410,15 +1474,26 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
 #endif
         }
 
-        /* 4) Store capacity patches (r_clamp in locked PAGE; r_chk / r_vspf in .text). */
-        {
+        /* 4) Store capacity patches (r_clamp in locked PAGE; r_chk / r_vspf in .text):
+         *    NEVER call zp_apply_store_caps when neither decompression hook is installed. */
+        if (r_sd || r_sq) {
             int cap_ok = zp_apply_store_caps(r_clamp, r_chk, r_vspf, smp);
             if (!cap_ok && rb_state == 0) rb_state = 3;
+        } else {
+            /* Both decompression hooks failed to install: caps were never applied. */
+            g_rva_ks_clamp = 0; g_rva_ks_chk = 0; g_rva_vspf = 0;
+            g_mc_trim_mode = 0;
         }
 
-        /* 5) Residency gate: zero hooks ever written -> safe to fail and unlock PAGE.
-              Any hook ever written (even if since rolled back) -> stay resident with SUCCESS. */
+        /* 5) Residency gate:
+         *    g_any_hook_written == 0 -> no call-site or trim-entry write was ever attempted;
+         *      restore cave padding, free preallocated context pool, unlock PAGE, return failure
+         *      with ZERO kernel modifications remaining.
+         *    g_any_hook_written == 1 -> a write was attempted (even if it failed or rollback
+         *      failed): stay resident with PAGE locked and return STATUS_SUCCESS. */
         if (!g_any_hook_written) {
+            if (memcmp(cave, orig_cave, sizeof(orig_cave)) != 0) wp_write(cave, orig_cave, sizeof(orig_cave));
+            zp_free_ctx();
             zp_unlock_page();
             set_code("FAIL_PATCH");
            

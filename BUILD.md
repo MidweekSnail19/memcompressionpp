@@ -93,8 +93,11 @@ The driver is unsigned source. To load it on a test machine:
    - `status=DONE`: driver loaded and stays resident (`DriverEntry` returned `STATUS_SUCCESS`).
      Pre-hook failure codes (`KERNEL_BUILD_MISMATCH` when the ntoskrnl CodeView RSDS GUID/Age
      does not match, `ABORT_PAGELOCK`, `ABORT_SIG`, `ABORT_CAVE`, `ABORT_DEC`, `ABORT_SMP`,
-     `ABORT_CTX`, `FAIL_CAVE`, and `FAIL_PATCH` when zero hooks ever stayed installed) never
-     carry `status=DONE`; on those paths zero hooks were written and `page_locked=0`.
+     `ABORT_CTX`, `FAIL_CAVE`, and `FAIL_PATCH` when `g_any_hook_written` is still `0`) never
+     carry `status=DONE`; on those paths no call-site or trim-entry write was attempted and
+     `page_locked=0` (once `g_any_hook_written` is set before a write attempt it is never cleared
+     and `DriverEntry` stays resident returning `STATUS_SUCCESS`; if neither decompression hook
+     installed, `zp_apply_store_caps` is never called).
      `NT_NOT_FOUND` (`page_locked=0`) means `ntoskrnl.exe` base could not be located. Early
      writes (`status=enter`, `KERNEL_BUILD_MISMATCH`, `NT_NOT_FOUND`, `ABORT_PAGELOCK`) omit
      fields that have not been computed yet; `ABORT_SIG`..`ABORT_CTX` include `ntbase`,
