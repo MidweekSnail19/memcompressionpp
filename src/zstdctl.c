@@ -1,7 +1,10 @@
 /* zstdctl.exe - stats / runtime toggles for the zstdpoc driver.
  *
  *   zstdctl [outfile]            dump driver counters (default outfile C:\zstdctl.txt)
- *   zstdctl ts0|ts1 [outfile]    trim-skip off / on (flips a driver flag; .text is not touched)
+ *   zstdctl ts0|ts1|ts2 [outfile]
+ *                                trim-skip mode (flips a driver flag; .text is not touched):
+ *                                ts0 = off (0), ts1 = skip trim + WSM aging (1),
+ *                                ts2 = skip trim only, keep aging (2)
  *   zstdctl ws [outfile]         set the Memory Compression WS floor   (debug driver builds only)
  *   zstdctl wd <secs> [outfile]  arm the bugcheck watchdog             (debug driver builds only)
  * Removed (no longer supported): wt0/wt1 (WT hook was removed) and oc0/oc1 (overcommit was removed).
@@ -27,7 +30,7 @@ typedef struct {
 
 static int is_cmd(const char *s)
 {
-    static const char *cmds[] = { "ts0", "ts1", "ws", "wd", "wt0", "wt1", "oc0", "oc1", NULL };
+    static const char *cmds[] = { "ts0", "ts1", "ts2", "ws", "wd", "wt0", "wt1", "oc0", "oc1", NULL };
     int i;
     for (i = 0; cmds[i]; i++) if (strcmp(s, cmds[i]) == 0) return 1;
     return 0;
@@ -51,8 +54,8 @@ int main(int argc, char **argv)
     if (argc > 1 && is_cmd(argv[1])) { cmd = argv[1]; argi = 2; }
     if (!cmd && argi < argc && argv[argi]) out = argv[argi];
 
-    /* ts0/ts1/ws take an optional outfile as the next argument */
-    if (cmd && (strcmp(cmd, "ts0") == 0 || strcmp(cmd, "ts1") == 0 || strcmp(cmd, "ws") == 0)) {
+    /* ts0/ts1/ts2/ws take an optional outfile as the next argument */
+    if (cmd && (strcmp(cmd, "ts0") == 0 || strcmp(cmd, "ts1") == 0 || strcmp(cmd, "ts2") == 0 || strcmp(cmd, "ws") == 0)) {
         if (argi < argc && argv[argi]) out = argv[argi];
     }
 
@@ -74,8 +77,8 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (cmd && (strcmp(cmd, "ts0") == 0 || strcmp(cmd, "ts1") == 0)) {
-        ULONG en = (cmd[2] == '1') ? 1 : 0;
+    if (cmd && (strcmp(cmd, "ts0") == 0 || strcmp(cmd, "ts1") == 0 || strcmp(cmd, "ts2") == 0)) {
+        ULONG en = (ULONG)(cmd[2] - '0');
         BOOL ok = DeviceIoControl(h, IOCTL_SET_TS, &en, sizeof(en), NULL, 0, &ret, NULL);
         char m[64];
         sprintf(m, "set_trimskip %lu -> %s\n", en, ok ? "ok" : "fail");
@@ -84,7 +87,9 @@ int main(int argc, char **argv)
     }
     if (cmd && strcmp(cmd, "ws") == 0) {
         typedef LONG (NTAPI *pNtQSI)(ULONG, PVOID, ULONG, PULONG);
-        pNtQSI q = (pNtQSI)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+        FARPROC fp = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+        pNtQSI q = NULL;
+        if (fp && sizeof(q) == sizeof(fp)) memcpy(&q, &fp, sizeof(q));
         ULONG sz = 4 << 20, i;
         unsigned char *buf = (unsigned char *)VirtualAlloc(NULL, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         ULONG nret = 0, pid = 0;

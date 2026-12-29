@@ -25,9 +25,18 @@
  *        VspfCapPages  -> MiStoreExtendVirtualPagefile (Virtual Store Paging File cap)
  *      (the structure offsets +0x8B4 and the PspSystemPartition global 0xFC7EE0 are tied to
  *       the RSDS-validated kernel build)
- *   3. trim-skip: MiTrimOrAgeWorkingSet returns 0 for the Memory Compression process
- *      (EPROCESS Flags3 & 0x40000000).  The trampoline checks a global flag (g_trim_skip,
- *      default 1); zstdctl ts0/ts1 only flips that flag - .text is never rewritten at runtime.
+ *   3. trim-skip: MiTrimOrAgeWorkingSet entry trampoline, active only on process working
+ *      sets (WorkingSetType [m+0xB8] & 0xF == 0) of the Memory Compression process
+ *      (m = EPROCESS + 0x400 so [m+0x1FC] = EPROCESS Flags3 & 0x40000000).  The three-state
+ *      global flag g_trim_skip (default 0) selects:
+ *        0 (ts0, default): pass through to the original function with original flags
+ *        1 (ts1):          return 0 immediately - skips BOTH trim and WSM aging (plus
+ *                          0x8/0x10 access-bit handling and MiAgeAweRegions)
+ *        2 (ts2):          clear trim flags (r8d &= ~0x385, i.e. clear 0x1/0x4/0x80/0x300
+ *                          including EmptyWS, keep 0x7A = 0x2/0x8/0x10/0x20/0x40 aging
+ *                          and access-bit flags) and tail-jump to the original function
+ *                          so the kernel runs aging, lock/attach pairs and epilogue.
+ *      zstdctl ts0/ts1/ts2 only flips g_trim_skip - .text is never rewritten at runtime.
  *   4. All .text writes go through wp_write(): CR0.WP is cleared per-CPU inside a
  *      KeIpiGenericCall barrier so every other CPU is parked at IPI_LEVEL while bytes change.
  *   5. The pageable PAGE section holding the SmpDirtyStoreCreate clamp is locked with
@@ -80,7 +89,7 @@ static ULONG g_page_start = 0, g_page_end = 0;   /* ntoskrnl PAGE (pageable) sec
 static PVOID g_page_lock = NULL;      /* MmLockPagableDataSection handle (kept locked on success) */
 static ULONG g_ts_rva = 0;        /* MiTrimOrAgeWorkingSet entry RVA (trim-skip site) */
 static UCHAR *g_ts_cave = NULL;   /* trim-skip trampoline */
-static volatile LONG g_trim_skip = 1; /* 1 = trim-skip on (default), 0 = off; read by the trampoline */
+static volatile LONG g_trim_skip = 0; /* 0 = off (default), 1 = skip trim+aging, 2 = skip trim only; read by trampoline */
 static ULONG g_rva_ks_clamp = 0, g_rva_ks_chk = 0, g_rva_vspf = 0;
 
 /* original LZ4 decompressors (call targets discovered by the signature scan) */
@@ -650,6 +659,52 @@ static void put_abs_jmp(UCHAR *p, ULONG64 target)
     p[10] = 0xFF; p[11] = 0xE0;
 }
 
+/* Build the 85-byte trim-skip trampoline (all internal branches rel32).  Returns byte count
+ * (85) or 0 on internal error.  Layout (verified against objdump of the emitted bytes):
+ *   test byte [rcx+0xB8],0xF / jne orig        (WorkingSetType must be 0 = process WS)
+ *   mov eax,[rcx+0x1FC] / test eax,0x40000000 / je orig   (MC Flags3 bit)
+ *   mov rax,&g_trim_skip
+ *   cmp dword [rax],2 / je do_ts2
+ *   cmp dword [rax],1 / jne orig
+ *   xor eax,eax / ret
+ * do_ts2: and r8d,0xFFFFFC7A                 (clear 0x385 trim bits, keep 0x7A)
+ * orig:   mov [rsp+0x10],rbx / movabs rax,back / jmp rax */
+static int zp_build_ts_tramp(UCHAR *b, ULONG64 flag_addr, ULONG64 back_addr)
+{
+    static const UCHAR p0[] = {0xF6,0x81,0xB8,0x00,0x00,0x00,0x0F};
+    static const UCHAR p1[] = {0x8B,0x81,0xFC,0x01,0x00,0x00, 0xA9,0x00,0x00,0x00,0x40};
+    static const UCHAR p_ts2[] = {0x83,0x38,0x02};
+    static const UCHAR p_ts1[] = {0x83,0x38,0x01};
+    static const UCHAR p_ret0[] = {0x33,0xC0,0xC3};
+    static const UCHAR p_do2[] = {0x41,0x81,0xE0,0x7A,0xFC,0xFF,0xFF};
+    static const UCHAR p_orig[] = {0x48,0x89,0x5C,0x24,0x10};
+    static const UCHAR p_jmp[] = {0xFF,0xE0};
+    int q = 0, f1, f2, f3, f4, pdo2, porig;
+
+    memcpy(b + q, p0, sizeof(p0)); q += (int)sizeof(p0);
+    b[q++] = 0x0F; b[q++] = 0x85; f1 = q; q += 4;          /* jne orig */
+    memcpy(b + q, p1, sizeof(p1)); q += (int)sizeof(p1);
+    b[q++] = 0x0F; b[q++] = 0x84; f2 = q; q += 4;          /* je orig */
+    b[q++] = 0x48; b[q++] = 0xB8; memcpy(b + q, &flag_addr, 8); q += 8;
+    memcpy(b + q, p_ts2, sizeof(p_ts2)); q += (int)sizeof(p_ts2);
+    b[q++] = 0x0F; b[q++] = 0x84; f3 = q; q += 4;          /* je do_ts2 */
+    memcpy(b + q, p_ts1, sizeof(p_ts1)); q += (int)sizeof(p_ts1);
+    b[q++] = 0x0F; b[q++] = 0x85; f4 = q; q += 4;          /* jne orig */
+    memcpy(b + q, p_ret0, sizeof(p_ret0)); q += (int)sizeof(p_ret0);
+    pdo2 = q;
+    memcpy(b + q, p_do2, sizeof(p_do2)); q += (int)sizeof(p_do2);
+    porig = q;
+    memcpy(b + q, p_orig, sizeof(p_orig)); q += (int)sizeof(p_orig);
+    b[q++] = 0x48; b[q++] = 0xB8; memcpy(b + q, &back_addr, 8); q += 8;
+    memcpy(b + q, p_jmp, sizeof(p_jmp)); q += (int)sizeof(p_jmp);
+    if (q != 85) return 0;
+    { LONG r; r = porig - (f1 + 4); memcpy(b + f1, &r, 4);
+      r = porig - (f2 + 4); memcpy(b + f2, &r, 4);
+      r = pdo2 - (f3 + 4); memcpy(b + f3, &r, 4);
+      r = porig - (f4 + 4); memcpy(b + f4, &r, 4); }
+    return q;
+}
+
 /* ---------- registry BootStatus ---------- */
 static WCHAR g_stat[512];
 static int g_pos;
@@ -707,9 +762,10 @@ static NTSTATUS zp_dispatch(PDEVICE_OBJECT dev, PIRP irp)
     if (sp->MajorFunction == IRP_MJ_DEVICE_CONTROL && sp->Parameters.DeviceIoControl.IoControlCode == ZP_IOCTL_SET_TS &&
                sp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(ULONG) && irp->AssociatedIrp.SystemBuffer) {
         ULONG en = *(ULONG *)irp->AssociatedIrp.SystemBuffer;
+        irp->IoStatus.Information = 0;
         if (g_ts_rva && g_ts_cave) {
-            g_trim_skip = en ? 1 : 0;     /* the trampoline checks this flag; .text is never rewritten */
-            irp->IoStatus.Information = 0;
+            if (en > 2) st = STATUS_INVALID_PARAMETER;
+            else g_trim_skip = (LONG)en;  /* 0 / 1 / 2; .text is never rewritten */
         } else {
             st = STATUS_INVALID_DEVICE_REQUEST;
         }
@@ -844,10 +900,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     {
         static const UCHAR p_fast[] = {0x48,0x8b,0xc4,0x44,0x89,0x48,0x20,0x4c,0x89,0x40,0x18,0x48,0x89,0x50,0x10,0x48,0x89,0x48,0x08};
         static const UCHAR p_dictc[] = {0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83,0xec,0x30,0x8b,0x82,0x28,0x40,0x00,0x00,0x49,0x8b,0xd8};
-        static const UCHAR p_dec[] = {0x48,0x89,0x5c,0x24,0x10,0x4c,0x89,0x44,0x24,0x18,0x48,0x89,0x4c,0x24,0x08,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56};
         static const UCHAR p_dictd[] = {0x48,0x83,0xec,0x38,0x49,0x8b,0xc0,0x44,0x8b,0xc2,0x48,0x8b,0xd0,0xe8};
         static const UCHAR pre_fast[] = {0x48,0x8b,0xd6,0x44,0x89,0x4c,0x24,0x20};
-        static const UCHAR pre_dec[] = {0x48,0x89,0x44,0x24,0x20};
         static const UCHAR pre_dictc[] = {0x48,0x89,0x6c,0x24,0x20};
         static const UCHAR pre_dictd[] = {0x48,0x89,0x44,0x24,0x30};
         /* HC wrapper bodies and the unique instruction prefixes immediately before their call sites */
@@ -876,7 +930,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         {
             static const UCHAR s_trim[] = {0x48,0x89,0x5c,0x24,0x10,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x83,0xec,0x40,0x8b,0x99,0xb8,0x00,0x00,0x00};
             r_ts = zp_sig(s_trim, sizeof(s_trim));
-            cave_ts = find_cave_from(0x6CF2F7, 48);
+            cave_ts = find_cave_from(0x6CF2F7, 96);
         }
         /* store size patch sites */
         {
@@ -905,7 +959,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         smp = psp ? *(UCHAR **)(psp + 0x18) : NULL;
 
         if (!(ff && fc && fd && fq && fhc && fhcp && sf && sc && sh && shp && sd && sq)) { zp_unlock_page(); sa(" ABORT_SIG"); write_status(); return STATUS_UNSUCCESSFUL; }
-        if (!cave || !r_ts || !cave_ts) { zp_unlock_page(); sa(" ABORT_CAVE"); write_status(); return STATUS_UNSUCCESSFUL; }
+        if (!cave || !r_ts || !cave_ts || (cave_ts < cave + 96 && cave_ts + 96 > cave)) { zp_unlock_page(); sa(" ABORT_CAVE"); write_status(); return STATUS_UNSUCCESSFUL; }
         if (!r_clamp || !r_chk || !r_vspf || !ok_dec) { zp_unlock_page(); sa(" ABORT_DEC"); write_status(); return STATUS_UNSUCCESSFUL; }
         if (!smp) { zp_unlock_page(); sa(" ABORT_SMP"); write_status(); return STATUS_UNSUCCESSFUL; }
     }
@@ -939,29 +993,16 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         if (r1 != 1 || r2 != 1 || r3 != 1 || r4 != 1 || r5 != 1 || r6 != 1) { zp_unlock_page(); sa(" FAIL_PATCH"); write_status(); return STATUS_UNSUCCESSFUL; }
     }
 
-    /* ---- keep the Memory Compression process WS from being trimmed/emptied ----
-       MiTrimOrAgeWorkingSet: if (MSUPPORT[0x1fc] & 0x40000000) { if (g_trim_skip) return 0; }
-       else fall through to the original first instruction.  The flag is read from the trampoline,
-       so ts0/ts1 never rewrite .text. */
+    /* ---- trim-skip trampoline (process WS of Memory Compression only) ----
+       Flags3 in [m+0x1FC] = EPROCESS Flags3 (0x40000000 = MC); WorkingSetType = [m+0xB8] & 0xF.
+       g_trim_skip: 0 = orig, 1 = return 0 (skips trim + WSM aging), 2 = clear 0x385 trim bits
+       (keep 0x7A aging/access-bit flags) and tail-jump to orig.  Runtime flag read from the
+       trampoline, so ts0/ts1/ts2 never rewrite .text. */
 #ifndef ZP_NO_TRIMSKIP
     {
-        UCHAR s4[48]; int q = 0;
-        ULONG64 back = (ULONG64)(g_nt + r_ts + 5);
-        ULONG64 flag = (ULONG64)&g_trim_skip;
-        LONG j_orig, j_skip;
-        s4[q++] = 0x8B; s4[q++] = 0x81; s4[q++] = 0xFC; s4[q++] = 0x01; s4[q++] = 0x00; s4[q++] = 0x00; /* mov eax,[rcx+0x1fc] */
-        s4[q++] = 0xA9; s4[q++] = 0x00; s4[q++] = 0x00; s4[q++] = 0x00; s4[q++] = 0x40;                  /* test eax,0x40000000 */
-        j_orig = q; s4[q++] = 0x74; s4[q++] = 0x00;                                                        /* jz orig (patched below) */
-        s4[q++] = 0x48; s4[q++] = 0xB8; memcpy(s4 + q, &flag, 8); q += 8;                                 /* mov rax,&g_trim_skip */
-        s4[q++] = 0x83; s4[q++] = 0x38; s4[q++] = 0x00;                                                    /* cmp dword [rax],0 */
-        j_skip = q; s4[q++] = 0x75; s4[q++] = 0x00;                                                        /* jne skip (patched below) */
-        s4[j_orig + 1] = (UCHAR)(q - (j_orig + 2));                                                        /* orig: */
-        s4[q++] = 0x48; s4[q++] = 0x89; s4[q++] = 0x5C; s4[q++] = 0x24; s4[q++] = 0x10;                  /* mov [rsp+0x10],rbx */
-        s4[q++] = 0x48; s4[q++] = 0xB8; memcpy(s4 + q, &back, 8); q += 8;                                 /* mov rax, back */
-        s4[q++] = 0xFF; s4[q++] = 0xE0;                                                                    /* jmp rax */
-        s4[j_skip + 1] = (UCHAR)(q - (j_skip + 2));                                                        /* skip: */
-        s4[q++] = 0x33; s4[q++] = 0xC0;                                                                    /* xor eax,eax */
-        s4[q++] = 0xC3;                                                                                    /* ret */
+        UCHAR s4[96];
+        int q = zp_build_ts_tramp(s4, (ULONG64)&g_trim_skip, (ULONG64)(g_nt + r_ts + 5));
+        if (!q || q > (int)sizeof(s4)) { zp_unlock_page(); sa(" FAIL_TS"); write_status(); return STATUS_UNSUCCESSFUL; }
         wp_write(cave_ts, s4, (SIZE_T)q);
         g_ts_rva = r_ts; g_ts_cave = cave_ts;
         {
