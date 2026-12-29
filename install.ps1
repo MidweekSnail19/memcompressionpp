@@ -1,4 +1,4 @@
-<#
+﻿<#
   install.ps1 - install the zstdpoc driver (memory-compression zstd patch set) on this machine.
   Run as Administrator.
 
@@ -8,7 +8,10 @@
   Steps:
     1. checks: test signing, Secure Boot / VBS+HVCI / BitLocker state, driver signature
     2. enable test signing if it is not already on (reboot, then run again)
-    3. copy zstdpoc.sys to %SystemRoot%\System32\drivers\zstdpoc.sys
+    3. copy zstdpoc.sys to %SystemRoot%\System32\drivers\zstdpoc.sys (direct overwrite; only if the
+       target file is confirmed locked/in use: rename it inside drivers\, write the new file
+       (renaming the old one back on copy failure), and MoveFileEx-delete the renamed old image
+       at next reboot - never move it to TEMP)
     4. create/update the kernel service (ImagePath = \SystemRoot\System32\drivers\zstdpoc.sys, Start=0)
     5. clean legacy parameter values (StoreCapMB, VspfCapPages, LZ4Only) and stale BootStatus
     6. derive + write the dynamic size parameters (patch_sizes.ps1, based on RAM:
@@ -66,15 +69,93 @@ if (-not $tsOn) {
 }
 if (-not (Test-Path $Driver)) { throw "driver not found: $Driver  (build it first, see BUILD.md)" }
 $dst = Join-Path $env:SystemRoot 'System32\drivers\zstdpoc.sys'
+$dstDir = Split-Path -Parent $dst
+if (-not ('ZpMoveFile' -as [type])) {
+  Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ZpMoveFile {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "MoveFileExW")]
+  private static extern bool MoveFileExW(string lpExistingFileName, IntPtr lpNewFileName, uint dwFlags);
+  // MOVEFILE_DELAY_UNTIL_REBOOT (0x4) with a real NULL lpNewFileName deletes on reboot. In PowerShell, passing
+  // $null to a C# string parameter marshals as "" (empty string), which makes MoveFileEx fail with error 3.
+  public static bool ScheduleDeleteOnReboot(string path, out uint win32Error) {
+    bool ok = MoveFileExW(path, IntPtr.Zero, 4);
+    win32Error = ok ? 0u : (uint)Marshal.GetLastWin32Error();
+    return ok;
+  }
+}
+"@
+}
+# Only Win32 file-occupancy codes (FACILITY_WIN32 0x8007xxxx) count as "target file in use":
+#   32   (0x80070020) ERROR_SHARING_VIOLATION   - opened by another process without write sharing
+#   1224 (0x800704C8) ERROR_USER_MAPPED_FILE    - section mapped against the file
+# Everything else (ERROR_ACCESS_DENIED=5, ERROR_DISK_FULL=112, etc.) is rethrown untouched.
+function Test-FileLockError([System.Exception]$Ex) {
+  $cur = $Ex
+  while ($null -ne $cur) {
+    # .NET Framework 4.x Win32Exception puts Win32 code in NativeErrorCode (HResult stays 0x80004005)
+    if ($cur -is [System.ComponentModel.Win32Exception] -and ($cur.NativeErrorCode -eq 32 -or $cur.NativeErrorCode -eq 1224)) { return $true }
+    $hr = [int64]$cur.HResult -band [int64]0xFFFFFFFF
+    if (($hr -band [int64]0xFFFF0000) -eq 0x80070000) {
+      $w32 = $hr -band 0xFFFF
+      if ($w32 -eq 32 -or $w32 -eq 1224) { return $true }
+    }
+    $cur = $cur.InnerException
+  }
+  return $false
+}
+$targetLocked = $false
 try {
-  Copy-Item $Driver $dst -Force -ErrorAction Stop
+  Copy-Item -LiteralPath $Driver -Destination $dst -Force -ErrorAction Stop
 } catch {
-  # A running kernel driver image file is locked against in-place overwrite (DriverUnload is NULL).
-  # Rename works on loaded images on the same NTFS volume: move the old image to TEMP, then write the new one.
-  $oldImg = Join-Path $env:TEMP ('zstdpoc.prev.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.sys')
-  Move-Item -Path $dst -Destination $oldImg -Force -ErrorAction Stop
-  Copy-Item $Driver $dst -Force -ErrorAction Stop
-  Write-Warning "Previous driver image moved to $oldImg (old driver stays in memory until reboot)."
+  # Confirm that the TARGET ($dst) itself is occupied - never guess from the exception alone
+  # (a locked source file also raises 0x80070020, and disk-full/ACL errors must never move $dst).
+  # A write-open of $dst with FileShare.None only fails with 0x80070020/0x800704C8 when $dst is in use.
+  if (Test-Path -LiteralPath $dst -PathType Leaf) {
+    try {
+      $fsProbe = [System.IO.File]::Open($dst, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+      $fsProbe.Close()
+      $fsProbe.Dispose()
+    } catch {
+      if (Test-FileLockError $_.Exception) { $targetLocked = $true }
+    }
+  }
+  if (-not $targetLocked) { throw }
+}
+if ($targetLocked) {
+  $oldHashBefore = (Get-FileHash -LiteralPath $dst -Algorithm SHA256 -ErrorAction Stop).Hash
+  # Rename inside the same drivers directory (same NTFS volume -> rename works on loaded images,
+  # no cross-volume copy, nothing left in TEMP). The running driver keeps executing from memory.
+  $oldImg = Join-Path $dstDir ('zstdpoc.prev.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.sys')
+  Move-Item -LiteralPath $dst -Destination $oldImg -Force -ErrorAction Stop
+  try {
+    Copy-Item -LiteralPath $Driver -Destination $dst -Force -ErrorAction Stop
+  } catch {
+    $innerCopyMsg = $_.Exception.Message
+    try {
+      # Remove any partial new file first: PS 5.1 Move-Item -Force does NOT overwrite an existing file.
+      if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force -ErrorAction Stop }
+      Move-Item -LiteralPath $oldImg -Destination $dst -Force -ErrorAction Stop
+      $restoredHash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256 -ErrorAction Stop).Hash
+      if ($restoredHash -ne $oldHashBefore) { throw "restored hash $restoredHash != original $oldHashBefore" }
+    } catch {
+      throw "New driver copy to $dst failed ($innerCopyMsg) and restoring the previous image from $oldImg to $dst also failed: $($_.Exception.Message). Previous driver image is preserved at $oldImg."
+    }
+    throw "New driver copy to $dst failed ($innerCopyMsg); previous driver image was renamed back to $dst (no file left in TEMP or under .prev)."
+  }
+  # New file is in place: schedule reboot deletion of the renamed old image (no TEMP residue).
+  [uint32]$win32 = 0
+  $delOk = [ZpMoveFile]::ScheduleDeleteOnReboot($oldImg, [ref]$win32)
+  if (-not $delOk) {
+    Remove-Item -LiteralPath $oldImg -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $oldImg) {
+      throw "New driver copied to $dst, but MoveFileEx reboot deletion of $oldImg failed (Win32 error $win32) and immediate delete also failed. Remove $oldImg manually."
+    }
+    Write-Warning "MoveFileEx reboot-delete scheduling failed (Win32 error $win32); removed previous image $oldImg immediately instead."
+  } else {
+    Write-Warning "Previous driver image was locked: renamed in place to $oldImg and scheduled for deletion at next reboot via MoveFileEx (old driver stays in memory until reboot)."
+  }
 }
 $svc = 'HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc'
 # Register with SCM if SCM does not know the service yet. A bare registry key under Services\zstdpoc
@@ -101,7 +182,7 @@ Set-ItemProperty $svc -Name Start -Value 0 -Type DWord
 & sc.exe query zstdpoc 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "service zstdpoc is not visible to SCM after registration (sc query exit $LASTEXITCODE)" }
 # Remove stale BootStatus from an earlier install and all legacy parameter names so the new
-# build never inherits old settings (UseOriginalLz4 is a current parameter and is left alone).
+# build never inherits old settings (UseOriginalLz4 and KeepInRam are current parameters and are left alone).
 Remove-ItemProperty -Path $svc -Name BootStatus -Force -ErrorAction SilentlyContinue
 $parKey = "$svc\Parameters"
 if (-not (Test-Path $parKey)) { New-Item -Path $parKey -Force | Out-Null }

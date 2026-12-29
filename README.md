@@ -127,8 +127,30 @@ kernel service and registers it in SCM (`sc.exe create` whenever SCM does not al
 leave a bare unregistered service key; `Type=1`, `ErrorControl=1`, `Start=0`,
 `ImagePath=\SystemRoot\System32\drivers\zstdpoc.sys` `ExpandString`), removes legacy parameter values (`StoreCapMB`, `VspfCapPages`, `LZ4Only`) and
 stale `BootStatus`, and runs `patch_sizes.ps1` to write `MaxStoreSizeMB` and
-`MaxStorePagefilePages` derived from RAM. `UseOriginalLz4` is a current parameter and is left
-alone by `install.ps1`. It does not touch PatchGuard.
+`MaxStorePagefilePages` derived from RAM. `UseOriginalLz4` and `KeepInRam` are current parameters and are left
+untouched by `install.ps1`. It does not touch PatchGuard. `install.ps1` is saved as
+**UTF-8 with BOM** so Windows PowerShell 5.1 on non-UTF-8 system code pages (e.g. Chinese
+GBK, ACP 936) decodes the `测试签名` / `是` match literals correctly instead of garbling
+them.
+
+**Replacing a driver image while the old driver is running.** `install.ps1` first tries a
+direct `Copy-Item -Force` to `System32\drivers\zstdpoc.sys`. It **only** falls back to
+rename-aside when the target exists and is confirmed **occupied**: Win32
+`ERROR_SHARING_VIOLATION` (`32`, `0x80070020`) or `ERROR_USER_MAPPED_FILE` (`1224`,
+`0x800704C8`) on the `Copy-Item` exception chain, or confirmed by a `FileShare.None` write-open
+probe failing with one of those codes. Any other failure (access-denied ACL, disk full, invalid
+source, etc.) is rethrown immediately without moving the existing file. In the confirmed-locked
+case it renames the old file **inside the `drivers` directory itself** to
+`zstdpoc.prev.<8hex>.sys` (same NTFS volume — never moved to `%TEMP%`, so no cross-volume copy
+and no TEMP leftovers), copies the new `.sys` to `zstdpoc.sys`, and:
+- if that copy fails, it removes any partial target and **renames the old file back to
+  `zstdpoc.sys`**, verifying its SHA-256 matches the pre-rename hash (and reports an explicit
+  error naming `$oldImg` if even that restore fails);
+- if the copy succeeds, it schedules reboot deletion of `zstdpoc.prev.<8hex>.sys` via
+  `MoveFileEx(oldPath, NULL, MOVEFILE_DELAY_UNTIL_REBOOT)` (`0x4`). The old driver keeps
+  running in memory until reboot; after reboot the service starts from the new `.sys` and
+  Session Manager has deleted the `.prev` file (neither `drivers\zstdpoc.prev.*` nor TEMP
+  copies remain).
 
 `BootStatus` normal-mode example (captured on the VM for the verified package):
 
