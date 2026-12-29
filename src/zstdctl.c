@@ -16,7 +16,7 @@ typedef struct {
     unsigned long long c_calls, c_bytes, c_err, d_calls, d_bytes, d_err, level, ntbase;
     unsigned long long pc_calls, fb_calls, fb_err, last_zerr, last_srcsize, last_src8, last_flags;
     unsigned long long ks_old, ks_now, ks_clamp, ks_chk, ks4, trim_skip;
-    unsigned long long ws_pid, ws_old_min, ws_old_max, ws_flags_old;
+    unsigned long long ws_pid, ws_old_min, ws_old_max, ws_flags_old, d_slot_miss;
 } ZP_STATS;
 
 #define IOCTL_GET_STATS 0x222000
@@ -128,8 +128,8 @@ int main(int argc, char **argv)
             if (f) {
                 fprintf(f, "comp_calls=%llu comp_bytes=%llu comp_err=%llu dec_calls=%llu dec_bytes=%llu dec_err=%llu level=%llu ntbase=%llx\n",
                         s.c_calls, s.c_bytes, s.c_err, s.d_calls, s.d_bytes, s.d_err, s.level, s.ntbase);
-                fprintf(f, "pc_calls=%llu fb_calls=%llu fb_err=%llu last_zerr=%llu last_srcsize=%llu last_src8=%llx last_flags=%llu\n",
-                        s.pc_calls, s.fb_calls, s.fb_err, s.last_zerr, s.last_srcsize, s.last_src8, s.last_flags);
+                fprintf(f, "pc_calls=%llu fb_calls=%llu fb_err=%llu slot_miss=%llu last_zerr=%llu last_srcsize=%llu last_src8=%llx last_flags=%llu\n",
+                        s.pc_calls, s.fb_calls, s.fb_err, s.d_slot_miss, s.last_zerr, s.last_srcsize, s.last_src8, s.last_flags);
                 fprintf(f, "ks_old=%llu ks_now=%llu ks_clamp=%llx ks_chk=%llx ks4=%llx trim_skip=%llu\n",
                         s.ks_old, s.ks_now, s.ks_clamp, s.ks_chk, s.ks4, s.trim_skip);
                 fprintf(f, "ws_pid=%llu ws_old_min=%llu ws_old_max=%llu ws_flags_old=%llx\n",

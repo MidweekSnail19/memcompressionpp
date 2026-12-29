@@ -28,6 +28,11 @@
  *      default 1); zstdctl ts0/ts1 only flips that flag - .text is never rewritten at runtime.
  *   4. All .text writes go through wp_write(): CR0.WP is cleared per-CPU inside a
  *      KeIpiGenericCall barrier so every other CPU is parked at IPI_LEVEL while bytes change.
+ *   5. The pageable PAGE section holding the SmpDirtyStoreCreate clamp is locked with
+ *      MmLockPagableDataSection() before any scan/write and stays locked (DriverUnload is
+ *      NULL), so the IPI-level write cannot fault and memory pressure cannot trim the patch
+ *      back to the on-disk 0x40000.  Decompression raises IRQL to DISPATCH_LEVEL around the
+ *      slot hold (when currently below DISPATCH_LEVEL) so a preempted thread cannot pin a slot.
  */
 #include <ntifs.h>
 #include <Zydis/Zydis.h>
@@ -65,6 +70,8 @@ static size_t g_cctx_size = 0, g_dctx_size = 0;
 static PUCHAR g_nt;
 static ULONG g_text_start = 0x200000, g_text_end = 0x704000;
 static ULONG g_img_end = 0x1200000;   /* PE SizeOfImage (RVA); used by whole-image signature scans */
+static ULONG g_page_start = 0, g_page_end = 0;   /* ntoskrnl PAGE (pageable) section RVA range */
+static PVOID g_page_lock = NULL;      /* MmLockPagableDataSection handle (kept locked on success) */
 static ULONG g_ts_rva = 0;        /* MiTrimOrAgeWorkingSet entry RVA (trim-skip site) */
 static UCHAR *g_ts_cave = NULL;   /* trim-skip trampoline */
 static volatile LONG g_trim_skip = 1; /* 1 = trim-skip on (default), 0 = off; read by the trampoline */
@@ -217,7 +224,7 @@ fail:
 
 /* ---------- format-0 (LZ4) hooks: zstd for new pages, original LZ4 for old pages ---------- */
 static volatile LONG64 g_c_calls, g_c_bytes, g_c_err, g_pc_calls, g_fb_calls, g_fb_err;
-static volatile LONG64 g_d_calls, g_d_bytes, g_d_err, g_d_last_zerr, g_d_last_srcsize, g_d_last_src8, g_d_last_flags;
+static volatile LONG64 g_d_calls, g_d_bytes, g_d_err, g_d_slot_miss, g_d_last_zerr, g_d_last_srcsize, g_d_last_src8, g_d_last_flags;
 
 static ULONG64 src8(const UCHAR *p, ULONG n) { ULONG64 v = 0; int i; for (i = 0; i < 8 && i < (int)n; i++) v |= ((ULONG64)p[i]) << (8 * i); return v; }
 static int zstd_magic(const UCHAR *p, ULONG n) { return p && n >= 4 && p[0] == 0x28 && p[1] == 0xB5 && p[2] == 0x2F && p[3] == 0xFD; }
@@ -266,12 +273,19 @@ static LONG ZcDecompress0(const UCHAR *src, ULONG srcSize, UCHAR *dst, ULONG dst
 {
     LONG ret;
     if (zstd_magic(src, srcSize)) {
-        size_t r; int idx;
+        size_t r; int idx; KIRQL old_irql = PASSIVE_LEVEL; int raised = 0;
         InterlockedIncrement64(&g_d_calls);
+        if (KeGetCurrentIrql() < DISPATCH_LEVEL) { old_irql = KeRaiseIrqlToDpcLevel(); raised = 1; }
         idx = d_acquire();
-        if (idx < 0) { InterlockedIncrement64(&g_d_err); return 0xC000009A; }
+        if (idx < 0) {
+            InterlockedIncrement64(&g_d_err);
+            InterlockedIncrement64(&g_d_slot_miss);
+            if (raised) KeLowerIrql(old_irql);
+            return 0xC000009A;
+        }
         r = ZSTD_decompressDCtx(g_dctx[idx], dst, dstSize, src, srcSize);
         d_release(idx);
+        if (raised) KeLowerIrql(old_irql);
         if (!ZSTD_isError(r)) {
             if (r != dstSize) { InterlockedIncrement64(&g_d_err); return 0xC0000102; }
             InterlockedAdd64(&g_d_bytes, (LONG64)r);
@@ -296,12 +310,19 @@ static LONG ZcDecompressP(const UCHAR *src, ULONG srcSize, UCHAR *dst, ULONG dst
 {
     LONG ret;
     if (zstd_magic(src, srcSize)) {
-        size_t r; int idx;
+        size_t r; int idx; KIRQL old_irql = PASSIVE_LEVEL; int raised = 0;
         InterlockedIncrement64(&g_d_calls);
+        if (KeGetCurrentIrql() < DISPATCH_LEVEL) { old_irql = KeRaiseIrqlToDpcLevel(); raised = 1; }
         idx = d_acquire();
-        if (idx < 0) { InterlockedIncrement64(&g_d_err); return 0xC000009A; }
+        if (idx < 0) {
+            InterlockedIncrement64(&g_d_err);
+            InterlockedIncrement64(&g_d_slot_miss);
+            if (raised) KeLowerIrql(old_irql);
+            return 0xC000009A;
+        }
         r = ZSTD_decompressDCtx(g_dctx[idx], dst, dstSize, src, srcSize);
         d_release(idx);
+        if (raised) KeLowerIrql(old_irql);
         if (!ZSTD_isError(r)) {
             if (r != dstSize) { InterlockedIncrement64(&g_d_err); return 0xC0000102; }
             InterlockedAdd64(&g_d_bytes, (LONG64)r);
@@ -399,7 +420,7 @@ static PUCHAR find_nt(void)
 /* parse the PE .text section of the loaded kernel: all scans are confined to it */
 static void zp_text_init(void)
 {
-    ULONG pe, vs, va;
+    ULONG pe, vs, va, img;
     USHORT nsec, optsz, i;
     UCHAR *sh;
     if (!g_nt) return;
@@ -407,18 +428,33 @@ static void zp_text_init(void)
     if (pe >= 0x1000 || !MmIsAddressValid(g_nt + pe) || *(ULONG *)(g_nt + pe) != 0x00004550) return;
     nsec = *(USHORT *)(g_nt + pe + 6);
     optsz = *(USHORT *)(g_nt + pe + 20);
+    img = *(ULONG *)(g_nt + pe + 24 + 56);   /* OptionalHeader.SizeOfImage */
+    if (img > g_text_end && img <= 0x20000000) g_img_end = img;
     sh = g_nt + pe + 24 + optsz;
     for (i = 0; i < nsec && i < 64; i++, sh += 40) {
+        vs = *(ULONG *)(sh + 8); va = *(ULONG *)(sh + 12);
         if (sh[0] == '.' && sh[1] == 't' && sh[2] == 'e' && sh[3] == 'x' && sh[4] == 't') {
-            vs = *(ULONG *)(sh + 8); va = *(ULONG *)(sh + 12);
             if (vs > 0x1000 && va < 0x8000000 && va + vs > va + 0x1000) { g_text_start = va; g_text_end = va + vs; }
-            break;
+        } else if (sh[0] == 'P' && sh[1] == 'A' && sh[2] == 'G' && sh[3] == 'E' && sh[4] == 0) {
+            /* exact section name "PAGE" (the pageable code section, not PAGELK/PAGEDATA/...) */
+            if (vs > 0 && va >= 0x1000 && va < g_img_end && va + vs > va && va + vs <= g_img_end) {
+                g_page_start = va; g_page_end = va + vs;
+            }
         }
     }
-    {
-        ULONG img = *(ULONG *)(g_nt + pe + 24 + 56);   /* OptionalHeader.SizeOfImage */
-        if (img > g_text_end && img <= 0x20000000) g_img_end = img;
-    }
+}
+/* lock the whole ntoskrnl PAGE section (PASSIVE_LEVEL, called from DriverEntry) */
+static PVOID zp_lock_page(void)
+{
+    PVOID h;
+    if (!g_nt || !g_page_start || g_page_end <= g_page_start || g_page_start >= g_img_end) return NULL;
+    h = MmLockPagableDataSection(g_nt + g_page_start);
+    if (h) g_page_lock = h;
+    return h;
+}
+static void zp_unlock_page(void)
+{
+    if (g_page_lock) { MmUnlockPagableImageSection(g_page_lock); g_page_lock = NULL; }
 }
 
 /* validate the kernel build by its CodeView RSDS record (GUID + Age) */
@@ -576,7 +612,7 @@ typedef struct {
     ULONG64 c_calls, c_bytes, c_err, d_calls, d_bytes, d_err, level, ntbase;
     ULONG64 pc_calls, fb_calls, fb_err, last_zerr, last_srcsize, last_src8, last_flags;
     ULONG64 ks_old, ks_now, ks_clamp, ks_chk, ks4, trim_skip;
-    ULONG64 ws_pid, ws_old_min, ws_old_max, ws_flags_old;
+    ULONG64 ws_pid, ws_old_min, ws_old_max, ws_flags_old, d_slot_miss;
 } ZP_STATS;
 #define ZP_IOCTL_GET_STATS 0x222000
 #define ZP_IOCTL_SET_MINWS 0x22200C
@@ -625,6 +661,7 @@ static NTSTATUS zp_dispatch(PDEVICE_OBJECT dev, PIRP irp)
         ZP_STATS *s = (ZP_STATS *)irp->AssociatedIrp.SystemBuffer;
         s->c_calls = (ULONG64)g_c_calls; s->c_bytes = (ULONG64)g_c_bytes; s->c_err = (ULONG64)g_c_err;
         s->d_calls = (ULONG64)g_d_calls; s->d_bytes = (ULONG64)g_d_bytes; s->d_err = (ULONG64)g_d_err;
+        s->d_slot_miss = (ULONG64)g_d_slot_miss;
         s->level = ZP_LEVEL; s->ntbase = (ULONG64)g_nt;
         s->pc_calls = (ULONG64)g_pc_calls; s->fb_calls = (ULONG64)g_fb_calls; s->fb_err = (ULONG64)g_fb_err;
         s->last_zerr = (ULONG64)g_d_last_zerr; s->last_srcsize = (ULONG64)g_d_last_srcsize; s->last_src8 = (ULONG64)g_d_last_src8; s->last_flags = (ULONG64)g_d_last_flags;
@@ -740,6 +777,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     if (!zp_check_rsds()) { sa(" RSDS_MISMATCH"); write_status(); return STATUS_REVISION_MISMATCH; }
     sa(" rsds=ok");
 
+    /* lock the pageable PAGE section before scanning/patching it (see header comment 5) */
+    if (!zp_lock_page()) { sa(" ABORT_PAGELOCK"); write_status(); return STATUS_UNSUCCESSFUL; }
+    sa(" lk=1");
+
     /* ---- phase A: locate & validate every site (read-only) ---- */
     {
         static const UCHAR p_fast[] = {0x48,0x8b,0xc4,0x44,0x89,0x48,0x20,0x4c,0x89,0x40,0x18,0x48,0x89,0x50,0x10,0x48,0x89,0x48,0x08};
@@ -797,14 +838,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         psp = *(UCHAR **)(g_nt + 0xFC7EE0);
         smp = psp ? *(UCHAR **)(psp + 0x18) : NULL;
 
-        if (!(ff && fc && fd && fq && sf && sc && sd && sq)) { sa(" ABORT_SIG"); write_status(); return STATUS_UNSUCCESSFUL; }
-        if (!cave || !r_ts || !cave_ts) { sa(" ABORT_CAVE"); write_status(); return STATUS_UNSUCCESSFUL; }
-        if (!r_clamp || !r_chk || !r_vspf || !ok_dec) { sa(" ABORT_DEC"); write_status(); return STATUS_UNSUCCESSFUL; }
-        if (!smp) { sa(" ABORT_SMP"); write_status(); return STATUS_UNSUCCESSFUL; }
+        if (!(ff && fc && fd && fq && sf && sc && sd && sq)) { zp_unlock_page(); sa(" ABORT_SIG"); write_status(); return STATUS_UNSUCCESSFUL; }
+        if (!cave || !r_ts || !cave_ts) { zp_unlock_page(); sa(" ABORT_CAVE"); write_status(); return STATUS_UNSUCCESSFUL; }
+        if (!r_clamp || !r_chk || !r_vspf || !ok_dec) { zp_unlock_page(); sa(" ABORT_DEC"); write_status(); return STATUS_UNSUCCESSFUL; }
+        if (!smp) { zp_unlock_page(); sa(" ABORT_SMP"); write_status(); return STATUS_UNSUCCESSFUL; }
     }
 
     /* ---- init static zstd contexts (before any hook can fire) ---- */
-    if (!zp_init_ctx()) { sa(" ABORT_CTX"); write_status(); return STATUS_INSUFFICIENT_RESOURCES; }
+    if (!zp_init_ctx()) { zp_unlock_page(); sa(" ABORT_CTX"); write_status(); return STATUS_INSUFFICIENT_RESOURCES; }
     sa(" csz="); shex((ULONG64)g_cctx_size); sa(" dsz="); shex((ULONG64)g_dctx_size); sa(" n="); snum(g_n_cctx);
 
     /* ---- phase B: apply patches (all through the SMP-safe wp_write) ---- */
@@ -825,7 +866,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         int r3 = patch_call(sd, fd, cave + 32);
         int r4 = patch_call(sq, fq, cave + 48);
         sa(" p="); snum(r1); snum(r2); snum(r3); snum(r4);
-        if (r1 != 1 || r2 != 1 || r3 != 1 || r4 != 1) { sa(" FAIL_PATCH"); write_status(); return STATUS_UNSUCCESSFUL; }
+        if (r1 != 1 || r2 != 1 || r3 != 1 || r4 != 1) { zp_unlock_page(); sa(" FAIL_PATCH"); write_status(); return STATUS_UNSUCCESSFUL; }
     }
 
     /* ---- keep the Memory Compression process WS from being trimmed/emptied ----
