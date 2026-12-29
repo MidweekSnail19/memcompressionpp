@@ -992,7 +992,9 @@ static NTSTATUS zp_create_secure_device(PDRIVER_OBJECT drv, PUNICODE_STRING name
     if (!NT_SUCCESS(RtlAddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, (PSID)&sid_adm))) return STATUS_INVALID_ACL;
     if (!NT_SUCCESS(RtlSetDaclSecurityDescriptor(sd, TRUE, acl, FALSE))) return STATUS_INVALID_SECURITY_DESCR;
     sd->Control |= SE_DACL_PROTECTED;
-    st = IoCreateDevice(drv, 0, name, FILE_DEVICE_UNKNOWN, 0, FALSE, out);
+    /* FILE_DEVICE_SECURE_OPEN applies the device DACL (SYSTEM/Administrators only) to relative
+     * opens as well, closing \\.\ZstdPoc\<anything> bypasses of the device ACL. */
+    st = IoCreateDevice(drv, 0, name, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, out);
     if (NT_SUCCESS(st) && *out) {
         NTSTATUS ss = ObSetSecurityObjectByPointer(*out, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
         if (!NT_SUCCESS(ss)) {
