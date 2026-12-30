@@ -11,9 +11,36 @@ Compression working-set trim policy switch.
 > It needs test signing, Secure Boot off and PatchGuard disabled (e.g. EfiGuard).
 > **Unsupported, test VM only — can BSOD.**
 
+## Results at a glance (benefits, costs, applicability)
+
+Measured on a 3 GB RAM / 8 vCPU test VM with a fixed 16 GB pagefile in a 5-round x 5-group
+randomized benchmark (medians below; full tables and conditions under [Measured results](#measured-results)).
+
+- **Benefits.** With `normal` mode (default, keep native working-set trimming): MC virtual size
+  before the cold revisit drops **34 %** (271.4 vs 413.0 MB), total disk writes drop **41 %**
+  (166.7 vs 284.0 MB) and cold-page p99 drops **44 %** (83.5 vs 148.8 us) compared with native LZ4.
+  With `keep-in-ram` mode (`KeepInRam=1` from boot, or `zstdctl mode keep-in-ram`): disk writes are
+  almost eliminated (total writes median **8.2 MB**) and cold-page p99 is the lowest of all groups
+  (**76.3 us** median), while the Memory Compression working set stays resident (MC WS close to MC Virt).
+- **Costs.** `normal` mode A sequential p99 is **2.52x** native (63.0 vs 25.0 us/page). `keep-in-ram`
+  trades away trim for residency: **+45.7 %** zstd decompression calls vs `normal` (1,048,013 vs 719,219),
+  higher read latency (A seq p99 **2.83x** native at 70.7 us; A rand p99 39.7 vs 20.2 us on `normal`) and
+  **lower available memory** after the hot loop (**123.3 MB** vs 257.8 MB on `normal`).
+- **Applicability and conditions.** Only the exact x64 Windows 11 kernel `10.0.26100.10248`
+  (RSDS `21a72870-b43d-e2bd-731d-cbdaa3a5643f` age 1; other kernels are rejected with
+  `status=KERNEL_BUILD_MISMATCH` and zero writes). Requires **test signing ON, Secure Boot OFF,
+  VBS/HVCI OFF and PatchGuard disabled** (e.g. EfiGuard). `DriverUnload` is `NULL`: once installed the
+  driver and any live trampoline stay resident until reboot (there is no live unload). **PoC for
+  test VMs only - can bugcheck (BSOD).**
+- **Corpus caveat (read the numbers with this in mind):** the benchmark corpus `anon_pages.bin`
+  contains **29.9 % all-zero pages** (19,627 of 65,536 pages). All-zero pages compress to almost
+  nothing, which inflates the apparent compression ratio and Store/pagefile savings; **actual
+  compression benefit on real, non-zero-mixed workloads may be lower**. All numbers also come from
+  a single VM configuration and a single corpus, not a broad hardware/application survey.
+
 ## What it patches (at `DriverEntry`)
 
-Every code patch site is located by a byte-signature scan of the ntoskrnl ntoskrnl PE image (`.text` and `PAGE` code) section
+Every code patch site is located by a byte-signature scan of the ntoskrnl PE image (`.text` and `PAGE` code sections)
 (bounded, page-validity guarded); there are **no hard-coded-RVA fallbacks**. If any required
 site or trampoline cave is missing, the driver aborts before modifying the kernel and says so
 in `BootStatus`. What is still bound to the exact kernel build (checked by the RSDS gate) are
@@ -306,9 +333,9 @@ in every precheck).
 - **Measured build for the 25 runs:** signed `fd793d2` (`.sys` SHA-256
   `6193AC3E353478359AF7D366B444E3AAB5DB8691FD0B65C4E593CF9F89256B4B`), before the renames and
   before `ts2` was removed. That is why `ts0`, `ts1` and the since-removed `ts2` appear in the raw
-  group labels below (mapped to `normal`, `keep-in-ram` and removed `ts2`). The current package's
-  own post-rename verification is reported separately under **VM verification of the current
-  package** below — these two sets are not mixed.
+  group labels below (mapped to `normal`, `keep-in-ram` and removed `ts2`). The post-rename package's
+  own verification is reported separately under **VM verification of the previous post-rename
+  build** below — these two sets are not mixed.
 - **Repetitions and randomization:** **5 rounds × 5 groups = 25 runs**, each group once per round
   in randomized order (seed `20261229`, recorded in advance), **each run after a fresh reboot**
   with ≥90 s of settling before precheck (measured precheck boot age 93–106 s). All 25 runs
@@ -316,7 +343,9 @@ in every precheck).
 - **Single corpus:** `C:\anon_pages.bin` (268,435,456 bytes = 65,536 pages of 4 KB; **29.9 %**
   all-zero pages (19,627 pages), 67.5 % unique non-zero pages (44,210 pages); SHA-256
   `FD34736C5EC4477B2C67CF8ADE05C826E51BDA42BC61BD08763085E6F05612AB`). Results are for this one
-  corpus only.
+  corpus only, and its **29.9 % all-zero pages** compress to near-zero size for free - so the
+  compression ratios and Store/disk savings above are optimistic and **actual compression benefit
+  on typical workloads with fewer zero pages is likely lower**.
 - **Disk cache condition:** VM `.vmx` had write-through enabled (`nvme0:0.writeThrough = "TRUE"`);
   host filesystem **read cache** could not be fully disabled, so disk byte volumes reflect guest
   I/O with host read caching in effect.
@@ -438,11 +467,14 @@ Judgment table vs native LZ4 (`<10 %` median difference **and** overlapping rang
 | R5 #4 | `keep-in-ram` | 0.60 / 69.90 | 1.20 / 22.50 | 0.60 / 78.80 | 0.5 | 7.6 | 1,076,570 |
 | R5 #5 | `UseOriginalLz4` | 0.60 / 24.90 | 1.10 / 16.00 | 0.60 / 147.40 | 142.8 | 466.4 | 0 |
 
-### VM verification of the current package (post-rename Commit 3 build)
+### VM verification of the previous post-rename build (`916e42b`, pre-review-round package)
 
-These runs were executed on the **rebuilt, signed Commit 3 package** (`.sys` SHA-256
-`FBAF5102AE89AC424D6F73935791D3BF602B19933F4E84F831B44634FCA5A304`) with the new names and default `normal` trim mode. They are **acceptance
-checks for the current package**, separate from the five-group dataset above. The VM has
+The runs in this subsection were executed **before this review round's four commits**, on the
+earlier rebuilt, signed post-rename package (an earlier "Commit 3" from the rename branch, not
+this branch's installer commit) — kept for history. This round's package verification is in the
+next section. These runs used the **signed package** (`.sys` SHA-256
+`FBAF5102AE89AC424D6F73935791D3BF602B19933F4E84F831B44634FCA5A304`) with the new names and default `normal` trim mode. They were **acceptance
+checks for that package**, separate from the five-group dataset above. The VM has
 **fixed 16 GB pagefile** for the A+B runs (same 3 GB / 8 vCPU / 26H2 VM), and was restored to
 `AutomaticManagedPagefile=True` with the official driver afterwards.
 
@@ -517,6 +549,122 @@ checks for the current package**, separate from the five-group dataset above. Th
 After verification the VM was restored to the official driver, `UseOriginalLz4` cleared,
 `AutomaticManagedPagefile=True` and `Start=0` and rebooted cleanly (`status=DONE codec_hooks=6/6`,
 `trim_mode=normal`, no new crash events).
+
+### VM verification of this review-round package (KeepInRam, MDL/failure-path hardening, installer)
+
+All results below are from this review round's commits on `zstd-hardening`, on the same
+3 GB RAM / 8 vCPU VM with **fixed 16 GB pagefile** for A+B (`C:\pagefile.sys` 16384/16384 MB).
+No fault-injection code was committed: fault-injection variants were built from exported snapshots
+in a directory **outside this repository**, compiled with **0 warnings** (also clean under
+`-Wall -Wextra -Werror`, stderr empty), signed with the same test certificate, and verified
+independently with a **read-only external probe driver** (reads kernel `.text`/globals and
+`EnumDeviceDrivers`, never writes kernel memory).
+
+- **Official package hashes:** `.sys` SHA-256 `85C272E21E7097F46D8BC2C83D817BBE3CBF24FCA4E38B45A7ABA8C77589E180`, `zstdctl.exe` SHA-256 `45C0891723EB38DDC32814CD7F21E51ABF81A9C6EB489858B28F6187F3484F38`.
+  Driver imports only from `ntoskrnl.exe`; MDL mapping arguments verified in compiled machine code
+  (5th arg `BugCheckOnFailure` = `0`, 6th arg `Priority` = `0x40000010` = `NormalPagePriority | MdlMappingNoExecute`).
+  Throughout all phases (all fault injections, A+B runs, reboots and install/uninstall tests) the
+  crash baseline never moved: **Event 1001 = 8, Event 41 = 20**, the same **5 pre-existing minidumps**
+  and **no `MEMORY.DMP`**.
+- **Fault injection (all 5 variants built and tested, none in repo):**
+  - **Inject a (hook written, verify fails, restore fails -> resident, no BSOD):** hook #1
+    (`site_compress_fast_reset`) really was written into `ntoskrnl`, post-write verify was forced to
+    report failure, and restore `wp_write` really failed. Result: driver stayed resident (`status=DONE`,
+    `page_locked=1`, `rollback=2`, `codec_hooks=3/6`, `limits=3/3`, `trim_hook=0`, `trim_mode=normal`).
+    External probe confirmed hook #1 call site still jumps to our `cave+0` thunk (restore genuinely
+    failed, bytes stayed written), the other 3 compression call sites are byte-identical to stock,
+    both decompression hooks are installed, and trim entry is stock. With `KeepInRam=1` set in this
+    degraded boot, `KeepInRam` stayed `1` in registry but `trim_mode=normal` and live `trim_skip=0`
+    before and after A+B (degraded mode forced `g_mc_trim_mode=0`). A+B passed (`bad=0`, `cold_bad=0`,
+    `dec_err=0`, `lz4_fallback_errors=0`, `context_wait_failures=0`) with live zstd compression
+    (`comp_calls` delta = 1,313,428) through the still-hooked `zstd_compress`. No blue screen.
+  - **Inject b (both decompression hooks fail before writing -> fail, zero kernel changes):**
+    `status=FAIL_PATCH`, `page_locked=0`, `codec_hooks=0/6`, `limits=0/3`, `trim_hook=0`, `rollback=0`,
+    `prev_store_mb=0`; `DriverEntry` returned failure, service not `RUNNING` (`sc start zstdpoc` failed
+    with exit 31), `zstdpoc_loaded=0` (`zstdctl` could not open the device). External probe
+    (before and after explicit `sc start`) verified all three size-limit sites (`r_clamp`, `r_chk`,
+    `r_vspf`), `SmPartition+0x8B4` (= 0, unchanged from clean baseline, never set to 131072),
+    all six codec call sites, trim entry and cave bytes are byte-for-byte identical to a clean
+    unpatched boot, context pools freed and `PAGE` unlocked. No blue screen.
+  - **Inject c (mapping returns NULL -> clean failure without blue screen, two cases):**
+    - *First mapping returns NULL (`fi_c1`):* `wp_write` cave write failed cleanly with
+      `BugCheckOnFailure=0` and `Priority=0x40000010` (`fi_map_calls=1`, `fi_map_nulls=1`,
+      `fi_bcf_bad=0`, `fi_prio_bad=0`); `status=FAIL_CAVE`, `page_locked=0`, `limits=0/3`,
+      `codec_hooks=0/6`, driver unloaded (`zstdpoc_loaded=0`, `sc start` failed), kernel bytes and
+      `SmPartition+0x8B4` identical to clean baseline. No blue screen.
+    - *Second mapping returns NULL, first (`site_decompress`, hook #3) fails on write (`fi_c2`):*
+      `g_any_hook_written` was set before the write attempt, so the driver stayed resident
+      (`status=DONE`, `page_locked=1`, `codec_hooks=1/6` = only hook #4 active, `limits=3/3`,
+      `trim_hook=0`, `trim_mode=normal`, `rollback=0`, `fi_map_nulls=1`, `fi_bcf_bad=0`, `fi_prio_bad=0`).
+      External probe verified hook #3's 5 call-site bytes were **not modified** (equal to original
+      `e8a2581c00`) while hook #4 points to `cave+48` and all four compression call sites are stock.
+      A+B ran with native LZ4 compression and 1 decompression hook: `bad=0`, `cold_bad=0` and all
+      error counters `0`, no blue screen.
+  - **Inject d (deliberate exception inside `zp_seh_call6`):** a NULL-pointer read fault was
+    triggered at `.Lzp_seh_b` inside `zp_seh_call6` (twice: direct call and via `wp_call_seh`).
+    External probe of non-paged driver globals after boot read `zp_fi_d_ran=1`, `zp_fi_d_done=0`,
+    `zp_fi_d_ret=0`, `zp_fi_d_wrc=0` (`wp_call_seh` returned `0`), `zp_fi_d_wout=0` (sentinel
+    `0x1111111111111111` cleared to `0` by `zp_seh_call6`) and `zp_fi_seh_armed=0`; the target
+    function's 64-bit magic return value was never produced. Normal boot succeeded (`status=DONE`,
+    `codec_hooks=6/6`, `limits=3/3`, `trim_hook=1`), proving non-faulting `zp_seh_call6` calls also
+    still work. No blue screen.
+- **Boot modes of the official package (installed by running `install.ps1` in a real child
+  PowerShell; `set_mode=''` precheck so no `zstdctl mode` command is ever issued):**
+  - **`KeepInRam=1` from boot (`UseOriginalLz4` unset), A+B without manual switch:**
+    `BootStatus` `status=DONE trim_hook=1 trim_mode=keep-in-ram codec_hooks=6/6`, live `zstdctl`
+    `trim_skip=1` before and after A+B; external probe confirmed `MiTrimOrAgeWorkingSet` entry
+    begins with `E9` jumping to our `cave_ts` trampoline. Loaded `$dst` SHA-256 matched `85C272E21E7097F46D8BC2C83D817BBE3CBF24FCA4E38B45A7ABA8C77589E180`.
+    A+B: `bad=0`, `cold_bad=0`, `dec_err=0`, `lz4_fallback_errors=0`, `context_wait_failures=0`,
+    exit codes all `0`, no reboot during load. **MC WS close to Virt:** before cold revisit MC WS =
+    **290.3 MB** vs MC Virt = **290.2 MB** (**100.0%**), after cold revisit **303.6 MB** vs
+    **303.6 MB** (**100.0%**). Reference points: cold p99 98.60 us, total disk writes 7.57 MB,
+    A seq p99 93.4 us.
+  - **`KeepInRam=1` together with `UseOriginalLz4=1` (override check):** `BootStatus`
+    `trim_mode=normal`, `trim_hook=0`, `use_original_lz4=1`, `codec_hooks=0/6`, `limits=3/3`,
+    live `trim_skip=0`, while registry `KeepInRam` remained `1`. External probe confirmed all six
+    codec call sites and trim entry are byte-identical to stock (caps only). `KeepInRam` is forced
+    to `0` in non-full-zstd mode.
+  - **`normal` from boot (`KeepInRam` and `UseOriginalLz4` unset), A+B:** `trim_mode=normal`,
+    `trim_hook=1`, live `trim_skip=0` before and after A+B; `bad=0`, `cold_bad=0` and all error
+    counters `0` (`comp_calls` delta = 2,135,669, real zstd compression). Reference points:
+    cold p99 303.00 us, total disk writes 241.27 MB, A seq p99 85.6 us (single acceptance
+    run, not added to the 5-run medians).
+- **Installer and uninstaller live tests (real child `powershell.exe` 5.1):**
+  - `install.ps1` UTF-8 **with BOM**: Git blob begins with `EF BB BF`; parses with **0 errors** in
+    PS 5.1 on both host and guest and matches localized bcdedit `testsigning` labels. `MoveFileEx`
+    passes a true `NULL` `lpNewFileName` (`IntPtr.Zero` inside C#, with `GetLastWin32Error` read
+    immediately there) because PowerShell marshals `$null` into a C# `string` parameter as `""`
+    (empty string), which made `MoveFileEx` fail with `ERROR_PATH_NOT_FOUND` (3) in the first live
+    run here — caught by VM verification and fixed before the passing run below.
+  - **Overwrite running driver, zero leftover files:** installing over the running driver with
+    `KeepInRam=1` set preserved `KeepInRam=1`, put the new file on disk and loaded it after reboot
+    (`trim_mode=keep-in-ram`). With an external process holding `$dst` open with `FileShare`
+    `Read|Delete` (verified to make `Copy-Item` fail with sharing violation while still permitting
+    rename and hashing), `install.ps1` renamed the old image **inside `drivers`** to
+    `zstdpoc.prev.<8hex>.sys` (never TEMP), copied the new image, and scheduled reboot deletion with
+    `MoveFileEx` (`MOVEFILE_DELAY_UNTIL_REBOOT`): `PendingFileRenameOperations` contained the
+    `.prev` path and the running driver stayed loaded. **After releasing the handle and rebooting:**
+    `$dst` SHA-256 equals the new image, `zstdpoc.prev*` files in `drivers` = **0**, `zstdpoc*` files
+    in `drivers` = **only `zstdpoc.sys`**, `PendingFileRenameOperations` has no `.prev` entries, and
+    no `zstdpoc*` files were left in TEMP (`C:\Windows\Temp`, process TEMP, user TEMPs).
+  - **Rollback on new-file copy failure:** with `$dst` locked, the first real `Copy-Item` failed
+    (sharing violation -> rename), and the second `Copy-Item` wrote 2048 partial bytes and threw
+    `IOException`: `install.ps1` deleted the partial `$dst`, renamed the old image back to `$dst`
+    and verified SHA-256 (`$dst` hash exactly restored, `.prev` count `0`, no TEMP residue).
+  - **Non-target failures do not rename:** `Copy-Item` throwing `0x80070020` (sharing-violation code)
+    while `$dst` is actually writable, `Copy-Item` throwing `0x80070070` (`ERROR_DISK_FULL`), and a
+    nonexistent `-Driver` path all exited non-zero with `$dst` byte-identical, `0` `.prev` files and
+    no pending rename entries.
+  - **`uninstall.ps1` cleans `KeepInRam`:** with `KeepInRam=1` set, `uninstall.ps1` exited `0` and
+    removed `Parameters`, `KeepInRam`, `BootStatus` and `HKLM\SOFTWARE\ZstdPoc`. After reboot
+    `sc query zstdpoc` failed, `zstdpoc_loaded=0` (also confirmed absent via `EnumDeviceDrivers`),
+    `zstdpoc.sys` was gone from `drivers`, and no new crash events occurred.
+
+After all tests the VM was restored: official package re-installed via `install.ps1` (default `-File`
+invocation), `KeepInRam`/`UseOriginalLz4` unset, `AutomaticManagedPagefile=True` restored, external
+probe driver unloaded and deleted (`sc query zpreprobe` fails and module absent from
+`EnumDeviceDrivers`), and cleanly rebooted into `status=DONE codec_hooks=6/6 limits=3/3 trim_hook=1
+trim_mode=normal` with all error counters `0` and unchanged crash counts.
 
 ## New vs old names
 
