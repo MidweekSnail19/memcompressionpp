@@ -1,4 +1,4 @@
-/* zstdpoc.sys - zstd for the Windows Memory Compression store (PoC).
+/* zstdmem.sys - zstd for the Windows Memory Compression store (experimental).
  *
  * Patches applied at DriverEntry (ntoskrnl 10.0.26100.10248):
  *   The kernel build is validated first: the CodeView RSDS record (GUID + Age) of
@@ -26,7 +26,7 @@
  *      and stays resident with PAGE locked (DriverUnload = NULL).
  *      All zstd contexts are static (ZSTD_initStaticCCtx/DCtx, NonPagedPoolNx) and are handed
  *      out through a lock-free slot bitmap: no pool allocation on the compress/decompress path.
- *   2. Compressed-store size limits (HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters):
+ *   2. Compressed-store size limits (HKLM\SYSTEM\CurrentControlSet\Services\zstdmem\Parameters):
  *        MaxStoreSizeMB        -> SmPartition +0x8B4, SmpDirtyStoreCreate clamp (MaxStoreSizeMB*8),
  *                                 SmStStart validation immediate (MaxStoreSizeMB*8 - 1)
  *        MaxStorePagefilePages -> MiStoreExtendVirtualPagefile (Virtual Store Paging File cap)
@@ -49,7 +49,7 @@
  *      UseOriginalLz4 or any degraded mode (trim_hook=0: compression rollback, dec hooks not both
  *      installed, trim hook install failure) forces g_mc_trim_mode = 0.  BootStatus trim_mode
  *      truthfully reports this boot-time g_mc_trim_mode.
- *      zstdctl mode normal / zstdctl mode keep-in-ram only flips g_mc_trim_mode (boot default is
+ *      zstdmemctl mode normal / zstdmemctl mode keep-in-ram only flips g_mc_trim_mode (boot default is
  *      normal = 0 unless KeepInRam=1) - .text is never rewritten at runtime.
  *   4. All ntoskrnl code/immediate writes go through wp_write(): an MDL writable alias
  *      (MmMapLockedPagesSpecifyCache with BugCheckOnFailure=0 (5th arg, FALSE -> returns NULL
@@ -111,7 +111,7 @@ static PVOID g_page_lock = NULL;      /* MmLockPagableDataSection handle (kept l
 static ULONG g_ts_rva = 0;        /* MiTrimOrAgeWorkingSet entry RVA (trim-skip site) */
 static UCHAR *g_ts_cave = NULL;   /* trim-skip trampoline */
 static volatile LONG g_mc_trim_mode = 0; /* 0 = normal native pass-through (default), 1 = keep-in-ram skip trim+aging; read by trampoline */
-static ULONG g_rva_ks_clamp = 0, g_rva_ks_chk = 0, g_rva_vspf = 0;
+static ULONG g_rva_store_clamp = 0, g_rva_store_check = 0, g_rva_vspf = 0;
 
 /* original LZ4 decompressors (call targets discovered by the signature scan) */
 typedef LONG (*orig_dec0_t)(const UCHAR *src, ULONG srcSize, UCHAR *dst, ULONG dstSize, ULONG *pFinal);
@@ -291,7 +291,7 @@ fail:
 }
 
 /* ---------- format-0 (LZ4) hooks: zstd for new pages, original LZ4 for old pages ---------- */
-static volatile LONG64 g_c_calls, g_c_bytes, g_c_err, g_pc_calls, g_fb_calls, g_fb_err;
+static volatile LONG64 g_c_calls, g_c_bytes, g_c_err, g_dict_prefix_compress_calls, g_fb_calls, g_fb_err;
 static volatile LONG64 g_hc_calls = 0, g_hc_dict_calls = 0, g_hc_err = 0;
 static volatile LONG64 g_d_calls, g_d_bytes, g_d_err, g_d_slot_miss, g_d_last_zerr, g_d_last_srcsize, g_d_last_src8, g_d_last_flags;
 
@@ -341,7 +341,7 @@ static NTSTATUS zstd_compress_dict(void *state, const UCHAR *prefix, const UCHAR
     UNREFERENCED_PARAMETER(state); UNREFERENCED_PARAMETER(prefix); UNREFERENCED_PARAMETER(r9d);
     if (cap > 0xF90) cap = 0xF90;
     InterlockedIncrement64(&g_c_calls);
-    InterlockedIncrement64(&g_pc_calls);
+    InterlockedIncrement64(&g_dict_prefix_compress_calls);
     idx = c_acquire();
     if (idx < 0) { InterlockedIncrement64(&g_c_err); return 0xC0000023; }
     r = ZSTD_compress2(g_cctx[idx], dst, cap, src, 4096);
@@ -1009,15 +1009,15 @@ static void write_status(void)
     if (g_pos > 0 && k < 755) out[k++] = L' ';
     for (j = 0; j < g_pos && k < 764; j++) out[k++] = g_fields[j];
     out[k] = 0;
-    RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, L"\\Registry\\Machine\\SOFTWARE\\ZstdPoc", L"Status", REG_SZ, out, (ULONG)((k + 1) * sizeof(WCHAR)));
-    RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\zstdpoc", L"BootStatus", REG_SZ, out, (ULONG)((k + 1) * sizeof(WCHAR)));
+    RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, L"\\Registry\\Machine\\SOFTWARE\\ZstdMem", L"Status", REG_SZ, out, (ULONG)((k + 1) * sizeof(WCHAR)));
+    RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\zstdmem", L"BootStatus", REG_SZ, out, (ULONG)((k + 1) * sizeof(WCHAR)));
 }
 
 /* ---------- IOCTL / stats ---------- */
 typedef struct {
     ULONG64 c_calls, c_bytes, c_err, d_calls, d_bytes, d_err, level, ntbase;
-    ULONG64 pc_calls, fb_calls, fb_err, last_zerr, last_srcsize, last_src8, last_flags;
-    ULONG64 ks_old, ks_now, ks_clamp, ks_chk, ks4, trim_skip;
+    ULONG64 dict_prefix_compress_calls, fb_calls, fb_err, last_zerr, last_srcsize, last_src8, last_flags;
+    ULONG64 prev_store_mb, current_store_mb, store_clamp_immediate, store_check_immediate, trim_entry_first_byte, trim_mode_value;
     ULONG64 ws_pid, ws_old_min, ws_old_max, ws_flags_old, d_slot_miss;
     ULONG64 hc_calls, hc_dict_calls, hc_err;
 } ZP_STATS;
@@ -1026,7 +1026,7 @@ typedef struct {
 #define ZP_IOCTL_SET_MODE 0x222010
 #define ZP_IOCTL_WATCHDOG 0x222008
 static PDEVICE_OBJECT g_dev = NULL;
-static ULONG g_ks_old = 0;
+static ULONG g_prev_store_mb = 0;
 
 #ifdef ZP_DEBUG_IOCTLS
 /* Dangerous debug-only helpers (default OFF): arbitrary-PID working-set floor and a bugcheck
@@ -1043,7 +1043,7 @@ static VOID wd_thread(PVOID ctx)
         KeDelayExecutionThread(KernelMode, FALSE, &iv);
         if (g_wd_countdown > 0) {
             if (InterlockedDecrement(&g_wd_countdown) == 0)
-                KeBugCheckEx(0xDEAD0006, (ULONG64)g_ks_old, 0, 0, 0);
+                KeBugCheckEx(0xDEAD0006, (ULONG64)g_prev_store_mb, 0, 0, 0);
         }
     }
 }
@@ -1072,15 +1072,15 @@ static NTSTATUS zp_dispatch(PDEVICE_OBJECT dev, PIRP irp)
         s->d_slot_miss = (ULONG64)g_d_slot_miss;
         s->hc_calls = (ULONG64)g_hc_calls; s->hc_dict_calls = (ULONG64)g_hc_dict_calls; s->hc_err = (ULONG64)g_hc_err;
         s->level = ZP_LEVEL; s->ntbase = (ULONG64)g_nt;
-        s->pc_calls = (ULONG64)g_pc_calls; s->fb_calls = (ULONG64)g_fb_calls; s->fb_err = (ULONG64)g_fb_err;
+        s->dict_prefix_compress_calls = (ULONG64)g_dict_prefix_compress_calls; s->fb_calls = (ULONG64)g_fb_calls; s->fb_err = (ULONG64)g_fb_err;
         s->last_zerr = (ULONG64)g_d_last_zerr; s->last_srcsize = (ULONG64)g_d_last_srcsize; s->last_src8 = (ULONG64)g_d_last_src8; s->last_flags = (ULONG64)g_d_last_flags;
-        s->ks_old = (ULONG64)g_ks_old;
+        s->prev_store_mb = (ULONG64)g_prev_store_mb;
         { UCHAR *psp = *(UCHAR **)(g_nt + 0xFC7EE0); UCHAR *smp = psp ? *(UCHAR **)(psp + 0x18) : NULL;
-          s->ks_now = smp ? (ULONG64)*(ULONG *)(smp + 0x8B4) : 0; }
-        s->ks_clamp = g_rva_ks_clamp ? (ULONG64)*(ULONG *)(g_nt + g_rva_ks_clamp + 1) : 0;
-        s->ks_chk = g_rva_ks_chk ? (ULONG64)*(ULONG *)(g_nt + g_rva_ks_chk + 3) : 0;
-        s->ks4 = g_ts_rva ? (ULONG64)g_nt[g_ts_rva] : 0;
-        s->trim_skip = (ULONG64)g_mc_trim_mode;
+          s->current_store_mb = smp ? (ULONG64)*(ULONG *)(smp + 0x8B4) : 0; }
+        s->store_clamp_immediate = g_rva_store_clamp ? (ULONG64)*(ULONG *)(g_nt + g_rva_store_clamp + 1) : 0;
+        s->store_check_immediate = g_rva_store_check ? (ULONG64)*(ULONG *)(g_nt + g_rva_store_check + 3) : 0;
+        s->trim_entry_first_byte = g_ts_rva ? (ULONG64)g_nt[g_ts_rva] : 0;
+        s->trim_mode_value = (ULONG64)g_mc_trim_mode;
 #ifdef ZP_DEBUG_IOCTLS
         s->ws_pid = (ULONG64)g_ws_pid; s->ws_old_min = g_ws_old_min; s->ws_old_max = g_ws_old_max; s->ws_flags_old = (ULONG64)g_ws_flags_old;
 #endif
@@ -1141,7 +1141,7 @@ static NTSTATUS zp_create_secure_device(PDRIVER_OBJECT drv, PUNICODE_STRING name
     if (!NT_SUCCESS(RtlSetDaclSecurityDescriptor(sd, TRUE, acl, FALSE))) return STATUS_INVALID_SECURITY_DESCR;
     sd->Control |= SE_DACL_PROTECTED;
     /* FILE_DEVICE_SECURE_OPEN applies the device DACL (SYSTEM/Administrators only) to relative
-     * opens as well, closing \\.\ZstdPoc\<anything> bypasses of the device ACL. */
+     * opens as well, closing \\.\ZstdMem\<anything> bypasses of the device ACL. */
     st = IoCreateDevice(drv, 0, name, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, out);
     if (NT_SUCCESS(st) && *out) {
         NTSTATUS ss = ObSetSecurityObjectByPointer(*out, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
@@ -1173,7 +1173,7 @@ static VOID zp_read_params(VOID) {
     tab[3].Flags = RTL_QUERY_REGISTRY_DIRECT; tab[3].Name = L"KeepInRam";
     tab[3].EntryContext = &g_keep_in_ram; tab[3].DefaultType = REG_DWORD; tab[3].DefaultData = &g_keep_in_ram_def; tab[3].DefaultLength = sizeof(ULONG);
     /* tab[4] left all-zero as terminator */
-    RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\zstdpoc\\Parameters", tab, NULL, NULL);
+    RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\zstdmem\\Parameters", tab, NULL, NULL);
     if (g_store_cap_mb < 0x100 || g_store_cap_mb > 0x100000) g_store_cap_mb = 0x20000;   /* clamp 256 MB .. 1 TB */
     if (g_vspf_cap_pages < 0x40000 || g_vspf_cap_pages > 0xFFFFFFFE) g_vspf_cap_pages = 0x400000;  /* clamp 1 GB .. 16 TB */
     g_use_original_lz4 = g_use_original_lz4 ? 1 : 0;
@@ -1183,7 +1183,7 @@ static VOID zp_read_params(VOID) {
 /* Apply the store capacity relaxation patches (r_clamp, r_chk, r_vspf immediates via wp_write
  * and SmPartition+0x8B4 store cap in non-paged pool), backing up and verifying each and rolling
  * back all four to their original values if any write fails verification.  On success sets
- * g_rva_ks_clamp / g_rva_ks_chk / g_rva_vspf to their RVAs and returns 1; on rollback returns 0
+ * g_rva_store_clamp / g_rva_store_check / g_rva_vspf to their RVAs and returns 1; on rollback returns 0
  * with each rva variable kept non-zero only if that site still differs from original after the
  * rollback attempt (so limits=N/3 never understates sites still modified in the kernel). */
 static int zp_apply_store_caps(ULONG r_clamp, ULONG r_chk, ULONG r_vspf, UCHAR *smp)
@@ -1196,7 +1196,7 @@ static int zp_apply_store_caps(ULONG r_clamp, ULONG r_chk, ULONG r_vspf, UCHAR *
     memcpy(orig_clamp, g_nt + r_clamp + 1, 4);
     memcpy(orig_chk, g_nt + r_chk + 3, 4);
     memcpy(orig_vspf, g_nt + r_vspf, 7);
-    g_ks_old = *(ULONG *)(smp + 0x8B4);
+    g_prev_store_mb = *(ULONG *)(smp + 0x8B4);
 
     nv7[0] = 0xB8;
     nv7[1] = (UCHAR)(g_vspf_cap_pages);
@@ -1206,12 +1206,12 @@ static int zp_apply_store_caps(ULONG r_clamp, ULONG r_chk, ULONG r_vspf, UCHAR *
     nv7[5] = 0x90; nv7[6] = 0x90;
 
     if (wp_write(g_nt + r_clamp + 1, &nv, 4) && *(volatile ULONG *)(g_nt + r_clamp + 1) == nv) {
-        c1 = 1; g_rva_ks_clamp = r_clamp;
+        c1 = 1; g_rva_store_clamp = r_clamp;
     } else cap_fail = 1;
 
     { ULONG nv_chk = nv - 1;
       if (wp_write(g_nt + r_chk + 3, &nv_chk, 4) && *(volatile ULONG *)(g_nt + r_chk + 3) == nv_chk) {
-          c2 = 1; g_rva_ks_chk = r_chk;
+          c2 = 1; g_rva_store_check = r_chk;
       } else cap_fail = 1; }
 
     if (wp_write(g_nt + r_vspf, nv7, 7) && memcmp(g_nt + r_vspf, nv7, 7) == 0) {
@@ -1222,12 +1222,12 @@ static int zp_apply_store_caps(ULONG r_clamp, ULONG r_chk, ULONG r_vspf, UCHAR *
     if (*(volatile ULONG *)(smp + 0x8B4) != g_store_cap_mb) cap_fail = 1;
 
     if (cap_fail) {
-        *(ULONG *)(smp + 0x8B4) = g_ks_old;
+        *(ULONG *)(smp + 0x8B4) = g_prev_store_mb;
         if (c3 || memcmp(g_nt + r_vspf, orig_vspf, 7) != 0) wp_write(g_nt + r_vspf, orig_vspf, 7);
         if (c2 || memcmp(g_nt + r_chk + 3, orig_chk, 4) != 0) wp_write(g_nt + r_chk + 3, orig_chk, 4);
         if (c1 || memcmp(g_nt + r_clamp + 1, orig_clamp, 4) != 0) wp_write(g_nt + r_clamp + 1, orig_clamp, 4);
-        g_rva_ks_clamp = (memcmp(g_nt + r_clamp + 1, orig_clamp, 4) != 0) ? r_clamp : 0;
-        g_rva_ks_chk   = (memcmp(g_nt + r_chk + 3, orig_chk, 4) != 0) ? r_chk : 0;
+        g_rva_store_clamp = (memcmp(g_nt + r_clamp + 1, orig_clamp, 4) != 0) ? r_clamp : 0;
+        g_rva_store_check   = (memcmp(g_nt + r_chk + 3, orig_chk, 4) != 0) ? r_chk : 0;
         g_rva_vspf     = (memcmp(g_nt + r_vspf, orig_vspf, 7) != 0) ? r_vspf : 0;
         return 0;
     }
@@ -1238,8 +1238,8 @@ static void sa_hook_fields(int rb_state)
 {
     int i, n = 0, lim = 0;
     for (i = 0; i < 6; i++) if (g_hk[i].active) n++;
-    if (g_rva_ks_clamp) lim++;
-    if (g_rva_ks_chk) lim++;
+    if (g_rva_store_clamp) lim++;
+    if (g_rva_store_check) lim++;
     if (g_rva_vspf) lim++;
     sa(" codec_hooks="); snum(n); sa("/6");
     sa(" limits="); snum(lim); sa("/3");
@@ -1252,7 +1252,7 @@ static void sa_size_fields(void)
 {
     sa(" max_store_mb="); sdecu((unsigned int)g_store_cap_mb);
     sa(" max_vspf_pages="); sdecu((unsigned int)g_vspf_cap_pages);
-    sa(" prev_store_mb="); sdecu((unsigned int)g_ks_old);
+    sa(" prev_store_mb="); sdecu((unsigned int)g_prev_store_mb);
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
@@ -1496,7 +1496,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
             if (!cap_ok && rb_state == 0) rb_state = 3;
         } else {
             /* Both decompression hooks failed to install: caps were never applied. */
-            g_rva_ks_clamp = 0; g_rva_ks_chk = 0; g_rva_vspf = 0;
+            g_rva_store_clamp = 0; g_rva_store_check = 0; g_rva_vspf = 0;
             g_mc_trim_mode = 0;
         }
 
@@ -1529,8 +1529,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     {
         UNICODE_STRING dn, sl;
         NTSTATUS ds, ls;
-        RtlInitUnicodeString(&dn, L"\\Device\\ZstdPoc");
-        RtlInitUnicodeString(&sl, L"\\DosDevices\\ZstdPoc");
+        RtlInitUnicodeString(&dn, L"\\Device\\ZstdMem");
+        RtlInitUnicodeString(&sl, L"\\DosDevices\\ZstdMem");
         ds = zp_create_secure_device(DriverObject, &dn, &g_dev);
         ls = STATUS_UNSUCCESSFUL;
         if (NT_SUCCESS(ds)) {

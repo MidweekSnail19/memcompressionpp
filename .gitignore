@@ -1,4 +1,8 @@
+# Build outputs: build/zstdmem.sys and build/zstdmemctl.exe (plus intermediate objects)
 build/
 *.o
 *.sys
 *.exe
+# Code-signing certificate exports (BUILD.md example: zstdmem-test.cer)
+*.cer
+*.pfx

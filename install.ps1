@@ -1,24 +1,24 @@
 ﻿<#
-  install.ps1 - install the zstdpoc driver (memory-compression zstd patch set) on this machine.
+  install.ps1 - install the zstdmem driver (memory-compression zstd patch set) on this machine.
   Run as Administrator.
 
   Requirements: test signing ON, Secure Boot OFF, PatchGuard disabled (e.g. EfiGuard), and a
-  validly signed zstdpoc.sys (see BUILD.md).
+  validly signed zstdmem.sys (see BUILD.md).
 
   Steps:
     1. checks: test signing, Secure Boot / VBS+HVCI / BitLocker state, driver signature
     2. enable test signing if it is not already on (reboot, then run again)
-    3. copy zstdpoc.sys to %SystemRoot%\System32\drivers\zstdpoc.sys (direct overwrite; only if the
+    3. copy zstdmem.sys to %SystemRoot%\System32\drivers\zstdmem.sys (direct overwrite; only if the
        target file is confirmed locked/in use: rename it inside drivers\, write the new file
        (renaming the old one back on copy failure), and MoveFileEx-delete the renamed old image
        at next reboot - never move it to TEMP)
-    4. create/update the kernel service (ImagePath = \SystemRoot\System32\drivers\zstdpoc.sys, Start=0)
+    4. create/update the kernel service (ImagePath = \SystemRoot\System32\drivers\zstdmem.sys, Start=0)
     5. clean legacy parameter values (StoreCapMB, VspfCapPages, LZ4Only) and stale BootStatus
     6. derive + write the dynamic size parameters (patch_sizes.ps1, based on RAM:
        MaxStoreSizeMB and MaxStorePagefilePages)
 #>
 param(
-  [string]$Driver = (Join-Path $PSScriptRoot 'build\zstdpoc.sys'),
+  [string]$Driver = (Join-Path $PSScriptRoot 'build\zstdmem.sys'),
   [int]$RamMB = 0
 )
 $ErrorActionPreference = 'Stop'
@@ -68,7 +68,7 @@ if (-not $tsOn) {
   exit 0
 }
 if (-not (Test-Path $Driver)) { throw "driver not found: $Driver  (build it first, see BUILD.md)" }
-$dst = Join-Path $env:SystemRoot 'System32\drivers\zstdpoc.sys'
+$dst = Join-Path $env:SystemRoot 'System32\drivers\zstdmem.sys'
 $dstDir = Split-Path -Parent $dst
 if (-not ('ZpMoveFile' -as [type])) {
   Add-Type -TypeDefinition @"
@@ -127,7 +127,7 @@ if ($targetLocked) {
   $oldHashBefore = (Get-FileHash -LiteralPath $dst -Algorithm SHA256 -ErrorAction Stop).Hash
   # Rename inside the same drivers directory (same NTFS volume -> rename works on loaded images,
   # no cross-volume copy, nothing left in TEMP). The running driver keeps executing from memory.
-  $oldImg = Join-Path $dstDir ('zstdpoc.prev.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.sys')
+  $oldImg = Join-Path $dstDir ('zstdmem.prev.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.sys')
   Move-Item -LiteralPath $dst -Destination $oldImg -Force -ErrorAction Stop
   try {
     Copy-Item -LiteralPath $Driver -Destination $dst -Force -ErrorAction Stop
@@ -157,30 +157,30 @@ if ($targetLocked) {
     Write-Warning "Previous driver image was locked: renamed in place to $oldImg and scheduled for deletion at next reboot via MoveFileEx (old driver stays in memory until reboot)."
   }
 }
-$svc = 'HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc'
-# Register with SCM if SCM does not know the service yet. A bare registry key under Services\zstdpoc
+$svc = 'HKLM:\SYSTEM\CurrentControlSet\Services\zstdmem'
+# Register with SCM if SCM does not know the service yet. A bare registry key under Services\zstdmem
 # (e.g. pre-created for Parameters values, or left over from an earlier manual edit) is NOT enough:
 # without Type=1 and an SCM service record SCM ignores it. Always verify sc.exe exit codes.
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'   # native stderr must not throw NativeCommandError before exit-code check (PS 5.1)
-& sc.exe query zstdpoc 2>&1 | Out-Null
+& sc.exe query zstdmem 2>&1 | Out-Null
 $svcKnownToScm = ($LASTEXITCODE -eq 0)
 $scCreateRc = 0
 $scCreateOut = ''
 if (-not $svcKnownToScm) {
-  $scCreateOut = (& sc.exe create zstdpoc type= kernel start= demand binPath= $dst 2>&1 | Out-String)
+  $scCreateOut = (& sc.exe create zstdmem type= kernel start= demand binPath= $dst 2>&1 | Out-String)
   $scCreateRc = $LASTEXITCODE
 }
 $ErrorActionPreference = $prevEap
 if (-not $svcKnownToScm -and $scCreateRc -ne 0) {
-  throw "sc.exe create zstdpoc failed (exit $scCreateRc): $($scCreateOut.Trim())"
+  throw "sc.exe create zstdmem failed (exit $scCreateRc): $($scCreateOut.Trim())"
 }
 Set-ItemProperty $svc -Name Type -Value 1 -Type DWord
 Set-ItemProperty $svc -Name ErrorControl -Value 1 -Type DWord
-Set-ItemProperty $svc -Name ImagePath -Value '\SystemRoot\System32\drivers\zstdpoc.sys' -Type ExpandString
+Set-ItemProperty $svc -Name ImagePath -Value '\SystemRoot\System32\drivers\zstdmem.sys' -Type ExpandString
 Set-ItemProperty $svc -Name Start -Value 0 -Type DWord
-& sc.exe query zstdpoc 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "service zstdpoc is not visible to SCM after registration (sc query exit $LASTEXITCODE)" }
+& sc.exe query zstdmem 2>&1 | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "service zstdmem is not visible to SCM after registration (sc query exit $LASTEXITCODE)" }
 # Remove stale BootStatus from an earlier install and all legacy parameter names so the new
 # build never inherits old settings (UseOriginalLz4 and KeepInRam are current parameters and are left alone).
 Remove-ItemProperty -Path $svc -Name BootStatus -Force -ErrorAction SilentlyContinue
@@ -190,4 +190,4 @@ foreach ($legacy in @('StoreCapMB', 'VspfCapPages', 'LZ4Only')) {
   Remove-ItemProperty -Path $parKey -Name $legacy -Force -ErrorAction SilentlyContinue
 }
 & (Join-Path $PSScriptRoot 'patch_sizes.ps1') -RamMB $RamMB | Out-Host
-"installed: $dst  (Start=0, ImagePath=\SystemRoot\System32\drivers\zstdpoc.sys, MaxStoreSizeMB/MaxStorePagefilePages written, legacy values cleaned). Reboot, then run zstdctl.exe (default mode normal; 'zstdctl.exe mode keep-in-ram' switches trim mode without rewriting .text)."
+"installed: $dst  (Start=0, ImagePath=\SystemRoot\System32\drivers\zstdmem.sys, MaxStoreSizeMB/MaxStorePagefilePages written, legacy values cleaned). Reboot, then run zstdmemctl.exe (default mode normal; 'zstdmemctl.exe mode keep-in-ram' switches trim mode without rewriting .text)."

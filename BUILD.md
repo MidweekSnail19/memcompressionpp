@@ -1,4 +1,4 @@
-# Building zstdpoc
+# Building MemCompression++ (zstdmem)
 
 Toolchain used: MSYS2 (ucrt64) gcc 16.2 + binutils, mingw-w64 headers (they ship the DDK
 headers, `<ucrt64>/include/ddk/ntddk.h`), linking against the mingw `ntoskrnl` import library.
@@ -19,7 +19,7 @@ Both libraries are compiled statically into the driver (zstd: `-DZSTD_DISABLE_AS
 ```bash
 export PATH=/c/msys64/ucrt64/bin:$PATH
 ZSTD_DIR=/path/to/zstd-1.6.0/lib ZYDIS_DIR=/path/to/Zydis ./build.sh
-# -> build/zstdpoc.sys  build/zstdctl.exe
+# -> build/zstdmem.sys  build/zstdmemctl.exe
 
 # other modes:
 #   ./build.sh clean     remove build/
@@ -27,12 +27,12 @@ ZSTD_DIR=/path/to/zstd-1.6.0/lib ZYDIS_DIR=/path/to/Zydis ./build.sh
 ```
 
 Incremental builds recompile a zstd/Zydis object only when its source is newer than the
-object (or when the compiler/flags stamp `build/.build_flags` changed); `src/zstdpoc.c` and
-`src/zstdctl.c` are always recompiled.
+object (or when the compiler/flags stamp `build/.build_flags` changed); `src/zstdmem.c` and
+`src/zstdmemctl.c` are always recompiled.
 
 `build.sh` compiles:
 
-- `src/zstdpoc.c` (driver; includes `ntddk.h`, `Zydis/Zydis.h`, `zstd.h`) with
+- `src/zstdmem.c` (driver; includes `ntddk.h`, `Zydis/Zydis.h`, `zstd.h`) with
 
       -O2 -mno-red-zone -fno-stack-protector -fno-builtin -fno-tree-vectorize
       -fno-tree-loop-distribute-patterns -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000000
@@ -46,9 +46,9 @@ object (or when the compiler/flags stamp `build/.build_flags` changed); `src/zst
 - links:
 
       gcc -shared -nostdlib -Wl,--subsystem,native -Wl,--entry,DriverEntry \
-          -o build/zstdpoc.sys build/zstdpoc.o build/obj_*.o -lntoskrnl -lgcc
+          -o build/zstdmem.sys build/zstdmem.o build/obj_*.o -lntoskrnl -lgcc
 
-- `src/zstdctl.c` → `build/zstdctl.exe` (normal Win32 console program).
+- `src/zstdmemctl.c` → `build/zstdmemctl.exe` (normal Win32 console program).
 
 ## Signing and loading
 
@@ -61,14 +61,14 @@ The driver is unsigned source. To load it on a test machine:
 2. Create a self-signed code-signing certificate, trust it machine-wide, and sign the driver
    (admin PowerShell):
 
-       $c = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=zstdpoc-test" `
+       $c = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=zstdmem-test" `
             -CertStoreLocation Cert:\CurrentUser\My
-       Export-Certificate -Cert $c -FilePath .\zstdpoc-test.cer | Out-Null
-       Import-Certificate -FilePath .\zstdpoc-test.cer -CertStoreLocation Cert:\LocalMachine\Root
-       Import-Certificate -FilePath .\zstdpoc-test.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher
-       Set-AuthenticodeSignature -FilePath .\build\zstdpoc.sys -Certificate $c -HashAlgorithm SHA256
+       Export-Certificate -Cert $c -FilePath .\zstdmem-test.cer | Out-Null
+       Import-Certificate -FilePath .\zstdmem-test.cer -CertStoreLocation Cert:\LocalMachine\Root
+       Import-Certificate -FilePath .\zstdmem-test.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher
+       Set-AuthenticodeSignature -FilePath .\build\zstdmem.sys -Certificate $c -HashAlgorithm SHA256
 
-   (or `signtool sign /fd sha256 /sha1 <thumbprint> build\zstdpoc.sys` with the Windows SDK).
+   (or `signtool sign /fd sha256 /sha1 <thumbprint> build\zstdmem.sys` with the Windows SDK).
 
 3. PatchGuard: the driver patches `ntoskrnl` `.text` at load. With Windows' PatchGuard
    active this can end in bugcheck `0x109`. Use EfiGuard (https://github.com/Mattiwatti/EfiGuard)
@@ -80,8 +80,8 @@ The driver is unsigned source. To load it on a test machine:
 
    and reboot (`Start=0`). Afterwards check the load status:
 
-       reg query HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc /v BootStatus
-       zstdctl.exe C:\zstdctl.txt && type C:\zstdctl.txt
+       reg query HKLM\SYSTEM\CurrentControlSet\Services\zstdmem /v BootStatus
+       zstdmemctl.exe C:\zstdmemctl.txt && type C:\zstdmemctl.txt
 
    `BootStatus` is a readable `key=value` line. Every write (including early and failure
    writes) emits exactly two leading fields — `status=` and `page_locked=` — with each key
@@ -120,9 +120,9 @@ The driver is unsigned source. To load it on a test machine:
      `trim_mode=normal` (default) or `trim_mode=keep-in-ram` (when `Parameters\KeepInRam` is `1`
      and full normal zstd mode installed the trim hook; forced `normal` in `UseOriginalLz4` or
      any degraded `trim_hook=0` mode) records `g_mc_trim_mode` at `DriverEntry`
-     time; `BootStatus` is written only at boot, so runtime switches with `zstdctl.exe mode
-     normal` / `zstdctl.exe mode keep-in-ram` are read back from the live `trim_skip` field
-     (`trim_skip=0` = `normal`, `trim_skip=1` = `keep-in-ram`) in `zstdctl` stats output.
+     time; `BootStatus` is written only at boot, so runtime switches with `zstdmemctl.exe mode
+     normal` / `zstdmemctl.exe mode keep-in-ram` are read back from the live `trim_mode` field
+     (`trim_mode=normal` or `trim_mode=keep-in-ram`) in `zstdmemctl` stats output.
    - `use_original_lz4`: `1` when registry `Parameters\UseOriginalLz4` was any nonzero DWORD
      at boot (normalized to `0`/`1`; native LZ4
      codec + size-limit relaxation only; no codec/trim hooks). `rollback`: `0` = none, `1` =

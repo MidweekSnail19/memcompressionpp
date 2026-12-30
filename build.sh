@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build zstdpoc.sys and zstdctl.exe with MSYS2 / mingw-w64 (x86_64) gcc.
+# Build zstdmem.sys and zstdmemctl.exe with MSYS2 / mingw-w64 (x86_64) gcc.
 #
 #   ZSTD_DIR   zstd 1.6.0 source, the lib/ directory           (https://github.com/facebook/zstd)
 #   ZYDIS_DIR  Zydis source tree, including dependencies/zycore (https://github.com/zyantific/zydis)
@@ -10,8 +10,8 @@
 #   ZSTD_DIR=/path/to/zstd/lib ZYDIS_DIR=/path/to/Zydis ./build.sh rebuild    # clean + full build
 #
 # Incremental rules: a source that is newer than its object is recompiled; changing the
-# compiler flags (or the compiler itself) discards all cached objects; src/zstdpoc.c is always
-# recompiled.  Output: build/zstdpoc.sys, build/zstdctl.exe
+# compiler flags (or the compiler itself) discards all cached objects; src/zstdmem.c is always
+# recompiled.  Output: build/zstdmem.sys, build/zstdmemctl.exe
 set -e
 CC=${CC:-gcc}
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -73,11 +73,11 @@ for f in Decoder DecoderData MetaInfo Mnemonic Register Segment SharedData Strin
 done
 
 # driver: always recompiled
-$CC $CFLAGS $ZYFLAGS -c "$HERE/src/zstdpoc.c" -o "$OUT/zstdpoc.o"
+$CC $CFLAGS $ZYFLAGS -c "$HERE/src/zstdmem.c" -o "$OUT/zstdmem.o"
 $CC -shared -nostdlib -Wl,--subsystem,native -Wl,--entry,DriverEntry \
-    -o "$OUT/zstdpoc.sys" "$OUT/zstdpoc.o" "$OUT"/obj_*.o -lntoskrnl -lgcc
+    -o "$OUT/zstdmem.sys" "$OUT/zstdmem.o" "$OUT"/obj_*.o -lntoskrnl -lgcc
 
 # user-mode control tool (always recompiled)
-$CC -O2 -o "$OUT/zstdctl.exe" "$HERE/src/zstdctl.c"
+$CC -O2 -o "$OUT/zstdmemctl.exe" "$HERE/src/zstdmemctl.c"
 
-ls -l "$OUT/zstdpoc.sys" "$OUT/zstdctl.exe"
+ls -l "$OUT/zstdmem.sys" "$OUT/zstdmemctl.exe"

@@ -1,8 +1,8 @@
 <#
-  patch_sizes.ps1 - dynamically size the two storage-backed limits of the zstdpoc driver.
+  patch_sizes.ps1 - dynamically size the two storage-backed limits of the zstdmem driver.
 
   The driver reads these two DWORDs from
-      HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters
+      HKLM\SYSTEM\CurrentControlSet\Services\zstdmem\Parameters
   at boot (DriverEntry) and falls back to its compiled defaults when absent:
       MaxStoreSizeMB        per-process keyed store size in MB          (default 0x20000 = 131072 MB = 128 GB)
       MaxStorePagefilePages Virtual Store Paging File cap in pages      (default 0x400000 = 4M pages = 16 GB)
@@ -31,7 +31,7 @@ param(
   [long]$MaxStorePagefilePages = 0
 )
 $ErrorActionPreference = 'Stop'
-$key = 'HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters'
+$key = 'HKLM:\SYSTEM\CurrentControlSet\Services\zstdmem\Parameters'
 if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
 
 # Clean legacy parameter names from older builds (new driver never reads them).

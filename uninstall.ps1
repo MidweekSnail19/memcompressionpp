@@ -1,8 +1,8 @@
-﻿# zstdpoc uninstall (run as Administrator)
+﻿# zstdmem uninstall (run as Administrator)
 #
 # NOTE: the driver has no DriverUnload routine (DriverUnload = NULL) on purpose - unloading it
 # while compressed-store pages still reference the zstd code would bugcheck (0x12B).  Therefore
-# 'sc stop zstdpoc' does NOT unload the running driver; the kernel stays patched until the next
+# 'sc stop zstdmem' does NOT unload the running driver; the kernel stays patched until the next
 # reboot.  This script removes the service, files and all parameters/status values (both current
 # names and legacy names StoreCapMB/VspfCapPages/LZ4Only and KeepInRam); reboot afterwards to restore an
 # unpatched kernel.
@@ -10,7 +10,7 @@
 # File removal rule: if the driver image is in use, rename it inside the drivers directory to
 # <name>.prev.<random>.sys FIRST and schedule MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT) only on that
 # renamed .prev path (with a real NULL lpNewFileName via IntPtr.Zero). Never schedule deletion of the
-# original zstdpoc.sys name: if the user reinstalls before rebooting, a pending delete on the original
+# original zstdmem.sys name: if the user reinstalls before rebooting, a pending delete on the original
 # name would delete the newly installed driver at reboot.
 param()
 $ErrorActionPreference = 'Continue'
@@ -71,13 +71,13 @@ function Remove-DriverImageFile([string]$Path, [string]$PrevPrefix) {
   return "renamed_to_prev_schedule_failed_win32_$win32"
 }
 
-$svc = 'HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc'
-$dst = Join-Path $env:SystemRoot 'System32\drivers\zstdpoc.sys'
+$svc = 'HKLM:\SYSTEM\CurrentControlSet\Services\zstdmem'
+$dst = Join-Path $env:SystemRoot 'System32\drivers\zstdmem.sys'
 $dstDir = Split-Path -Parent $dst
 $script:fileCleanupFailed = $false
 
-sc.exe stop zstdpoc 2>$null | Out-Null
-$delOut = (& sc.exe delete zstdpoc 2>&1 | Out-String).Trim()
+sc.exe stop zstdmem 2>$null | Out-Null
+$delOut = (& sc.exe delete zstdmem 2>&1 | Out-String).Trim()
 $delRc = $LASTEXITCODE
 
 # Remove registry parameters and status values explicitly even if the service key is pending deletion.
@@ -89,20 +89,20 @@ if (Test-Path $par) {
   Remove-Item $par -Recurse -Force -ErrorAction SilentlyContinue
 }
 Remove-ItemProperty -Path $svc -Name BootStatus -Force -ErrorAction SilentlyContinue
-Remove-ItemProperty -Path 'HKLM:\SOFTWARE\ZstdPoc' -Name Status -Force -ErrorAction SilentlyContinue
-Remove-Item 'HKLM:\SOFTWARE\ZstdPoc' -Recurse -Force -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path 'HKLM:\SOFTWARE\ZstdMem' -Name Status -Force -ErrorAction SilentlyContinue
+Remove-Item 'HKLM:\SOFTWARE\ZstdMem' -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item $svc -Recurse -Force -ErrorAction SilentlyContinue
 
-$fileState = Remove-DriverImageFile -Path $dst -PrevPrefix 'zstdpoc'
+$fileState = Remove-DriverImageFile -Path $dst -PrevPrefix 'zstdmem'
 # Also clean stale .prev images left by earlier installs (never touch the original name via MoveFileEx).
 $prevLeft = 0
-foreach ($f in @(Get-ChildItem -LiteralPath $dstDir -Filter 'zstdpoc.prev.*.sys' -File -ErrorAction SilentlyContinue)) {
-  $st = Remove-DriverImageFile -Path $f.FullName -PrevPrefix 'zstdpoc'
+foreach ($f in @(Get-ChildItem -LiteralPath $dstDir -Filter 'zstdmem.prev.*.sys' -File -ErrorAction SilentlyContinue)) {
+  $st = Remove-DriverImageFile -Path $f.FullName -PrevPrefix 'zstdmem'
   if ($st -like '*schedule_failed*' -or $st -like '*rename_failed*') { $prevLeft++ }
 }
 
 Write-Host "sc delete exit code: $delRc  ($delOut)"
-Write-Host "service/Parameters/BootStatus/HKLM\SOFTWARE\ZstdPoc cleaned; driver file state: $fileState"
+Write-Host "service/Parameters/BootStatus/HKLM\SOFTWARE\ZstdMem cleaned; driver file state: $fileState"
 Write-Host 'The running driver stays loaded until reboot (DriverUnload is NULL). Reboot to restore an unpatched kernel.'
 Write-Host 'Optional: bcdedit /set testsigning off'
 if ($script:fileCleanupFailed -or $prevLeft -gt 0) { exit 1 }

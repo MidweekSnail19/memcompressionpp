@@ -1,11 +1,11 @@
-# zstdpoc — zstd in Windows Memory Compression (PoC)
+# MemCompression++ — zstd in Windows Memory Compression
 
 A small kernel driver that switches the Windows **Memory Compression** store (Store Manager,
 "format 0" = LZ4) from LZ4 to **zstd 1.6.0 level 1** — pages compressed into the compressed
 store go through zstd instead of LZ4 — plus store size-limit lifts and an optional Memory
 Compression working-set trim policy switch.
 
-> Proof of concept for x64 Windows 11. Baseline: kernel `10.0.26100.10248` (ntkrnlmp.pdb
+> Experimental driver for x64 Windows 11. Baseline: kernel `10.0.26100.10248` (ntkrnlmp.pdb
 > RSDS `21a72870-b43d-e2bd-731d-cbdaa3a5643f`, age 1). The driver checks that CodeView record
 > at load; on any other kernel it patches **nothing** and reports `status=KERNEL_BUILD_MISMATCH`.
 > It needs test signing, Secure Boot off and PatchGuard disabled (e.g. EfiGuard).
@@ -19,7 +19,7 @@ randomized benchmark (medians below; full tables and conditions under [Measured 
 - **Benefits.** With `normal` mode (default, keep native working-set trimming): MC virtual size
   before the cold revisit drops **34 %** (271.4 vs 413.0 MB), total disk writes drop **41 %**
   (166.7 vs 284.0 MB) and cold-page p99 drops **44 %** (83.5 vs 148.8 us) compared with native LZ4.
-  With `keep-in-ram` mode (`KeepInRam=1` from boot, or `zstdctl mode keep-in-ram`): disk writes are
+  With `keep-in-ram` mode (`KeepInRam=1` from boot, or `zstdmemctl mode keep-in-ram`): disk writes are
   almost eliminated (total writes median **8.2 MB**) and cold-page p99 is the lowest of all groups
   (**76.3 us** median), while the Memory Compression working set stays resident (MC WS close to MC Virt).
 - **Costs.** `normal` mode A sequential p99 is **2.52x** native (63.0 vs 25.0 us/page). `keep-in-ram`
@@ -30,7 +30,7 @@ randomized benchmark (medians below; full tables and conditions under [Measured 
   (RSDS `21a72870-b43d-e2bd-731d-cbdaa3a5643f` age 1; other kernels are rejected with
   `status=KERNEL_BUILD_MISMATCH` and zero writes). Requires **test signing ON, Secure Boot OFF,
   VBS/HVCI OFF and PatchGuard disabled** (e.g. EfiGuard). `DriverUnload` is `NULL`: once installed the
-  driver and any live trampoline stay resident until reboot (there is no live unload). **PoC for
+  driver and any live trampoline stay resident until reboot (there is no live unload). **Experimental build for
   test VMs only - can bugcheck (BSOD).**
 - **Corpus caveat (read the numbers with this in mind):** the benchmark corpus `anon_pages.bin`
   contains **29.9 % all-zero pages** (19,627 of 65,536 pages). All-zero pages compress to almost
@@ -51,7 +51,7 @@ the data-structure offsets and global pointers listed in the last row.
 | 1 | Store Manager format-0 codec call sites (6): `LZ4_compress_fast_extState_fastReset`, `RtlLz4CompressDictPrefix`, `RtlLz4Decompress`, `RtlLz4DecompressDictPrefix`, `RtlLz4HCCompress`, `RtlLz4HCCompressDictPrefix` | all routed to zstd 1.6.0 level 1 wrappers `zstd_compress`, `zstd_compress_dict`, `zstd_page_decompress`, `zstd_page_decompress_dict`, `zstd_compress_hc`, `zstd_compress_hc_dict` (respectively). Both HC branches are intercepted; `SmGlobals+0x5DC` is left unchanged, so the kernel still selects HC but requests go through zstd. Hooks are installed **decompression first** (`zstd_page_decompress`, `zstd_page_decompress_dict`), and the four compression hooks **only if both decompression hooks succeeded**. Pages already in Store are read via magic-based dispatch: zstd magic → zstd, otherwise original LZ4 (`lz4_fallback_calls`); a zstd-magic hit that fails zstd decode also falls back to LZ4 before returning `0xC00004E0`. A zstd decompressed length other than 4096 returns `0xC0000102`. |
 | 2 | `SmPartition +0x8B4`, the `SmpDirtyStoreCreate` clamp immediate, the `SmStStart` check immediate | compressed-store size limit ← `MaxStoreSizeMB` (registry, default 128 GB) |
 | 3 | `MiStoreExtendVirtualPagefile` | Virtual Store Paging File cap ← `MaxStorePagefilePages` (registry, default 16 GB) |
-| 4 | `MiTrimOrAgeWorkingSet` entry trampoline (optional; installed only in full `zstd` mode) | Filter: `WorkingSetType == 0` (`[m+0xB8] & 0xF`, process working set) AND Memory Compression process (`[m+0x1FC]` = `EPROCESS.Flags3 & 0x40000000`, where `m` is `MMSUPPORT_INSTANCE*` = `EPROCESS+0x400`). Two-state driver flag `g_mc_trim_mode` (**default `0`**): `0` (`normal`, default) = tail-jump to original (native trim and aging); `1` (`keep-in-ram`) = **return 0 immediately, skipping BOTH trim and WSM-path aging** (plus `0x8`/`0x10` access-bit capture/reset and `MiAgeAweRegions`; non-hook paths like `MiSelfTrim`/`MiForcedTrim` are unaffected). `zstdctl mode normal` / `zstdctl mode keep-in-ram` only write `g_mc_trim_mode`; `.text` is never rewritten at runtime. Boot-time initial value of `g_mc_trim_mode` is `1` (`keep-in-ram`, set **before** the trim hook is installed) when registry `Parameters\KeepInRam=1`, otherwise `0` (`normal`, default); `UseOriginalLz4` or any degraded mode (`trim_hook=0`) forces `g_mc_trim_mode=0`. (`ts2` / mode value `2` was removed and is rejected by the IOCTL.) |
+| 4 | `MiTrimOrAgeWorkingSet` entry trampoline (optional; installed only in full `zstd` mode) | Filter: `WorkingSetType == 0` (`[m+0xB8] & 0xF`, process working set) AND Memory Compression process (`[m+0x1FC]` = `EPROCESS.Flags3 & 0x40000000`, where `m` is `MMSUPPORT_INSTANCE*` = `EPROCESS+0x400`). Two-state driver flag `g_mc_trim_mode` (**default `0`**): `0` (`normal`, default) = tail-jump to original (native trim and aging); `1` (`keep-in-ram`) = **return 0 immediately, skipping BOTH trim and WSM-path aging** (plus `0x8`/`0x10` access-bit capture/reset and `MiAgeAweRegions`; non-hook paths like `MiSelfTrim`/`MiForcedTrim` are unaffected). `zstdmemctl mode normal` / `zstdmemctl mode keep-in-ram` only write `g_mc_trim_mode`; `.text` is never rewritten at runtime. Boot-time initial value of `g_mc_trim_mode` is `1` (`keep-in-ram`, set **before** the trim hook is installed) when registry `Parameters\KeepInRam=1`, otherwise `0` (`normal`, default); `UseOriginalLz4` or any degraded mode (`trim_hook=0`) forces `g_mc_trim_mode=0`. (`ts2` / mode value `2` was removed and is rejected by the IOCTL.) |
 | — | data offsets tied to the RSDS-validated build: `PspSystemPartition` (`0xFC7EE0`), `SmPartition` (`+0x18`), its store size (`+0x8B4`), the `MiTrimOrAgeWorkingSet` site signature | validated by the RSDS check above |
 
 Compression uses statically allocated, non-paged (`NonPagedPoolNx`) zstd contexts created with
@@ -65,7 +65,7 @@ a DCtx slot (`d_acquire()`) and only while `KeGetCurrentIrql() <= APC_LEVEL`, th
 wrappers pre-touch every page of `src` (4 KB stride plus the last byte) with read-only `volatile`
 loads so non-resident source pages fault in **before** a slot is held. Slot exhaustion is bounded
 by a fixed pool of **64 preallocated DCtx slots** (~96 KB each, ~5.86 MiB non-paged pool) plus a
-bounded `pause`-retry (up to 2000 tries) in `d_acquire()`; `context_wait_failures` in `zstdctl`
+bounded `pause`-retry (up to 2000 tries) in `d_acquire()`; `context_wait_failures` in `zstdmemctl`
 counts any final slot-acquisition failure.
 
 All ntoskrnl code/immediate writes go through `wp_write()` **via an MDL writable system alias**
@@ -120,7 +120,7 @@ code, size-limit immediate, `SmPartition+0x8B4` or pool-allocation change behind
 application itself fails (`rollback=3`), the driver also stays resident (a write phase ran and
 caps roll back independently); `limits` and `codec_hooks` reflect what is still patched.
 Degraded states are explicit in `BootStatus` via `codec_hooks`, `use_original_lz4`,
-`rollback` and `limits`. The overcommit PoC of earlier builds has been removed; the commit limit
+`rollback` and `limits`. The overcommit experiment of earlier builds has been removed; the commit limit
 stays stock. `DriverUnload` is `NULL` on purpose: unloading while compressed pages reference the
 zstd code would bugcheck, so the driver stays loaded until reboot.
 
@@ -135,24 +135,24 @@ zstd code would bugcheck, so the driver stays loaded until reboot.
 ## Install
 
 ```powershell
-# 1) build (see BUILD.md) -> build\zstdpoc.sys, build\zstdctl.exe
-# 2) sign zstdpoc.sys with a trusted test certificate (see BUILD.md)
+# 1) build (see BUILD.md) -> build\zstdmem.sys, build\zstdmemctl.exe
+# 2) sign zstdmem.sys with a trusted test certificate (see BUILD.md)
 # 3) admin PowerShell:
-powershell -ExecutionPolicy Bypass -File install.ps1 -Driver .\build\zstdpoc.sys
+powershell -ExecutionPolicy Bypass -File install.ps1 -Driver .\build\zstdmem.sys
 # 4) reboot (the service is Start=0); then:
-reg query HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc /v BootStatus
-.\build\zstdctl.exe C:\zstdctl.txt ; type C:\zstdctl.txt
+reg query HKLM\SYSTEM\CurrentControlSet\Services\zstdmem /v BootStatus
+.\build\zstdmemctl.exe C:\zstdmemctl.txt ; type C:\zstdmemctl.txt
 ```
 
 `install.ps1` prints Secure Boot / VBS+HVCI / BitLocker / signature status before installing.
 If BCD test signing is **not** already on, it runs `bcdedit /set testsigning on`, prints
 `testsigning enabled - reboot, then run this script again` and exits **before** copying the
 driver — **reboot and run `install.ps1` a second time** in that case. Once test signing is on in
-BCD, it copies the driver to `System32\drivers\zstdpoc.sys`, creates/updates the `zstdpoc`
+BCD, it copies the driver to `System32\drivers\zstdmem.sys`, creates/updates the `zstdmem`
 kernel service and registers it in SCM (`sc.exe create` whenever SCM does not already know
-`zstdpoc`, checking `sc.exe` exit codes, so even a pre-created `Parameters` registry key cannot
+`zstdmem`, checking `sc.exe` exit codes, so even a pre-created `Parameters` registry key cannot
 leave a bare unregistered service key; `Type=1`, `ErrorControl=1`, `Start=0`,
-`ImagePath=\SystemRoot\System32\drivers\zstdpoc.sys` `ExpandString`), removes legacy parameter values (`StoreCapMB`, `VspfCapPages`, `LZ4Only`) and
+`ImagePath=\SystemRoot\System32\drivers\zstdmem.sys` `ExpandString`), removes legacy parameter values (`StoreCapMB`, `VspfCapPages`, `LZ4Only`) and
 stale `BootStatus`, and runs `patch_sizes.ps1` to write `MaxStoreSizeMB` and
 `MaxStorePagefilePages` derived from RAM. `UseOriginalLz4` and `KeepInRam` are current parameters and are left
 untouched by `install.ps1`. It does not touch PatchGuard. `install.ps1` is saved as
@@ -161,22 +161,22 @@ GBK, ACP 936) decodes the `测试签名` / `是` match literals correctly instea
 them.
 
 **Replacing a driver image while the old driver is running.** `install.ps1` first tries a
-direct `Copy-Item -Force` to `System32\drivers\zstdpoc.sys`. It **only** falls back to
+direct `Copy-Item -Force` to `System32\drivers\zstdmem.sys`. It **only** falls back to
 rename-aside when the target exists and is confirmed **occupied**: Win32
 `ERROR_SHARING_VIOLATION` (`32`, `0x80070020`) or `ERROR_USER_MAPPED_FILE` (`1224`,
 `0x800704C8`) on the `Copy-Item` exception chain, or confirmed by a `FileShare.None` write-open
 probe failing with one of those codes. Any other failure (access-denied ACL, disk full, invalid
 source, etc.) is rethrown immediately without moving the existing file. In the confirmed-locked
 case it renames the old file **inside the `drivers` directory itself** to
-`zstdpoc.prev.<8hex>.sys` (same NTFS volume — never moved to `%TEMP%`, so no cross-volume copy
-and no TEMP leftovers), copies the new `.sys` to `zstdpoc.sys`, and:
+`zstdmem.prev.<8hex>.sys` (same NTFS volume — never moved to `%TEMP%`, so no cross-volume copy
+and no TEMP leftovers), copies the new `.sys` to `zstdmem.sys`, and:
 - if that copy fails, it removes any partial target and **renames the old file back to
-  `zstdpoc.sys`**, verifying its SHA-256 matches the pre-rename hash (and reports an explicit
+  `zstdmem.sys`**, verifying its SHA-256 matches the pre-rename hash (and reports an explicit
   error naming `$oldImg` if even that restore fails);
-- if the copy succeeds, it schedules reboot deletion of `zstdpoc.prev.<8hex>.sys` via
+- if the copy succeeds, it schedules reboot deletion of `zstdmem.prev.<8hex>.sys` via
   `MoveFileEx(oldPath, NULL, MOVEFILE_DELAY_UNTIL_REBOOT)` (`0x4`). The old driver keeps
   running in memory until reboot; after reboot the service starts from the new `.sys` and
-  Session Manager has deleted the `.prev` file (neither `drivers\zstdpoc.prev.*` nor TEMP
+  Session Manager has deleted the `.prev` file (neither `drivers\zstdmem.prev.*` nor TEMP
   copies remain).
 
 `BootStatus` normal-mode example (captured on the VM for the verified package):
@@ -185,7 +185,7 @@ and no TEMP leftovers), copies the new `.sys` to `zstdpoc.sys`, and:
 status=DONE page_locked=1  ntbase=0xfffff8068ce00000 kernel_match=ok site_rvas=0x4ea9d2/0x4ea9c0/0x4eabf5/0x4eabe9 cctx=16 dctx=64 cctx_bytes=0x12018 dctx_bytes=0x176e0 codec_hooks=6/6 limits=3/3 trim_hook=1 trim_mode=normal use_original_lz4=0 rollback=0 max_store_mb=131072 max_vspf_pages=4194304 prev_store_mb=0 device_status=0x0 symlink_status=0x0
 ```
 
-Field reference (`BootStatus` and `HKLM\SOFTWARE\ZstdPoc\Status` carry the same string, written
+Field reference (`BootStatus` and `HKLM\SOFTWARE\ZstdMem\Status` carry the same string, written
 once at `DriverEntry`):
 
 - `status=DONE`: `DriverEntry` completed and the driver stays resident (`STATUS_SUCCESS`).
@@ -216,8 +216,8 @@ once at `DriverEntry`):
   It is `keep-in-ram` only when `KeepInRam=1` **and** the trim trampoline installed in full
   `zstd` mode (`trim_hook=1`); with `UseOriginalLz4=1` or any degraded mode (`trim_hook=0`) it
   is forced to `normal`.
-  Runtime mode switches with `zstdctl` update `g_mc_trim_mode` and the live `trim_skip` stat,
-  **not** `BootStatus`.
+  Runtime mode switches with `zstdmemctl` update `g_mc_trim_mode` and the live `trim_mode` stat
+  (`normal` or `keep-in-ram`), **not** `BootStatus` (`BootStatus` only records the boot-time mode).
 - `use_original_lz4`: `0` or `1` (`UseOriginalLz4` registry DWORD read at boot).
 - `rollback`: `0` = none; `1` = compression hooks rolled back cleanly (original 5 bytes verified,
   decompression hooks kept); `2` = compression rollback restore verification failed; `3` =
@@ -234,33 +234,37 @@ once at `DriverEntry`):
 powershell -ExecutionPolicy Bypass -File uninstall.ps1   # admin; reboot afterwards
 ```
 
-`uninstall.ps1` calls `sc.exe stop` / `sc.exe delete`, removes the `Parameters` subkey, the
-`BootStatus` value, `HKLM\SOFTWARE\ZstdPoc` and the service key, and deletes
-`System32\drivers\zstdpoc.sys` (scheduling deletion at next reboot via `MoveFileEx` if the file
-is still locked by the running kernel). It also explicitly cleans `KeepInRam` along with the
-other `Parameters` values before deleting the `Parameters` subkey.
+`uninstall.ps1` calls `sc.exe stop` / `sc.exe delete` for `zstdmem`, removes its `Parameters`
+subkey (including `KeepInRam`, `UseOriginalLz4` and all legacy values), the `BootStatus` value,
+`HKLM\SOFTWARE\ZstdMem` and the service key, and removes `System32\drivers\zstdmem.sys`.
+It tries a direct `Remove-Item` first; if the driver image is still occupied by the running
+kernel, it **renames it inside `drivers`** to `zstdmem.prev.<8hex>.sys` first and schedules
+`MoveFileEx(renamedPrevPath, NULL, MOVEFILE_DELAY_UNTIL_REBOOT)` on **that `.prev` path only**
+(passing a real `IntPtr.Zero` `lpNewFileName` inside C#, never PowerShell `$null` into a `string`
+parameter). It **never schedules deletion of the original `zstdmem.sys` file name**, so
+reinstalling before rebooting cannot cause the newly installed driver to be deleted at reboot.
+Leftover `zstdmem.prev.*.sys` images are also cleaned (directly or via `.prev` reboot deletion).
 
 Because `DriverUnload` is `NULL` and the running service is `NOT_STOPPABLE`, SCM keeps the running
 service record in memory (delete-pending) **until reboot**, even though its registry key is
-already gone. After reboot `sc query zstdpoc` fails (`ERROR_SERVICE_DOES_NOT_EXIST`) and the
+already gone. After reboot `sc query zstdmem` fails (`ERROR_SERVICE_DOES_NOT_EXIST`) and the
 driver image is no longer loaded. The kernel stays patched only until that reboot.
-
 ## Registry parameters (optional)
 
-`HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters` (read at `DriverEntry`; defaults
+`HKLM\SYSTEM\CurrentControlSet\Services\zstdmem\Parameters` (read at `DriverEntry`; defaults
 apply when a value is absent):
 
 ```powershell
 # enable "relax caps only, keep original LZ4" control mode (admin PowerShell, then reboot):
-New-Item -Path "HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters" -Force | Out-Null
-Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters" -Name UseOriginalLz4 -Type DWord -Value 1
+New-Item -Path "HKLM:\SYSTEM\CurrentControlSet\Services\zstdmem\Parameters" -Force | Out-Null
+Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\zstdmem\Parameters" -Name UseOriginalLz4 -Type DWord -Value 1
 # back to normal zstd mode (then reboot):
-Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters" -Name UseOriginalLz4 -Type DWord -Value 0
+Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\zstdmem\Parameters" -Name UseOriginalLz4 -Type DWord -Value 0
 
-# boot straight into keep-in-ram trim mode (no manual zstdctl switch needed after reboot):
-Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters" -Name KeepInRam -Type DWord -Value 1
+# boot straight into keep-in-ram trim mode (no manual zstdmemctl switch needed after reboot):
+Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\zstdmem\Parameters" -Name KeepInRam -Type DWord -Value 1
 # boot back in normal trim mode (then reboot):
-Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters" -Name KeepInRam -Type DWord -Value 0
+Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\zstdmem\Parameters" -Name KeepInRam -Type DWord -Value 0
 ```
 
 | value | meaning | default | `patch_sizes.ps1` rule |
@@ -268,7 +272,7 @@ Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters" -N
 | `MaxStoreSizeMB` | per-process compressed-store size, MB | `0x20000` (128 GB) | `clamp(max(128 GB, 16 × RAM), 1 TB)` |
 | `MaxStorePagefilePages` | Virtual Store Paging File cap, 4 KB pages | `0x400000` (16 GB) | `round_up_1GB(max(16 GB, 4 × RAM))`, ≤ `0xFFFFFFFE` |
 | `UseOriginalLz4` | DWORD mode switch: `1` = "relax size limits only, still LZ4" (same `.sys` as normal mode, **not** a separate build). Installs **no codec hooks** (`codec_hooks=0/6`, native kernel LZ4 compress and decompress) and **no trim-skip hook** (`trim_hook=0`); forces `g_mc_trim_mode=0`; **still preallocates zstd CCtx/DCtx contexts**; still applies `MaxStoreSizeMB` / `MaxStorePagefilePages` size-limit patches (`limits=3/3`); reports `use_original_lz4=1` in `BootStatus`. Read only at `DriverEntry` → change requires reboot | `0` | not set by `patch_sizes.ps1` (set manually; `install.ps1` leaves it untouched) |
-| `KeepInRam` | DWORD boot trim mode: `1` = set `g_mc_trim_mode=1` (`keep-in-ram`) **before** installing the trim hook in full normal `zstd` mode, so after reboot MC trim+aging is skipped right from boot **without running `zstdctl mode keep-in-ram` manually** (`BootStatus` reports `trim_mode=keep-in-ram` and live `zstdctl` `trim_skip` is `1` from boot). Still `0` (`normal`) in `UseOriginalLz4=1` mode or **any** degraded mode (`trim_hook=0`: compression rollback, partial/missing decompression hooks, trim-hook install failure) — and `trim_mode` in `BootStatus` reflects this. Read only at `DriverEntry` → change requires reboot. After boot `zstdctl mode normal` / `keep-in-ram` can still switch `g_mc_trim_mode` at runtime. Why boot-time matters: pages written to the pagefile *before* switching are not recalled, so starting in `keep-in-ram` from `DriverEntry` (before the post-boot compression burst) keeps MC working set close to MC virtual size from the start | `0` | not set by `patch_sizes.ps1` (set manually; `install.ps1` and `patch_sizes.ps1` leave it untouched; `uninstall.ps1` removes it) |
+| `KeepInRam` | DWORD boot trim mode: `1` = set `g_mc_trim_mode=1` (`keep-in-ram`) **before** installing the trim hook in full normal `zstd` mode, so after reboot MC trim+aging is skipped right from boot **without running `zstdmemctl mode keep-in-ram` manually** (`BootStatus` reports `trim_mode=keep-in-ram` and live `zstdmemctl` `trim_mode` is `keep-in-ram` from boot). Still `0` (`normal`) in `UseOriginalLz4=1` mode or **any** degraded mode (`trim_hook=0`: compression rollback, partial/missing decompression hooks, trim-hook install failure) — and `trim_mode` in `BootStatus` reflects this. Read only at `DriverEntry` → change requires reboot. After boot `zstdmemctl mode normal` / `keep-in-ram` can still switch `g_mc_trim_mode` at runtime. Why boot-time matters: pages written to the pagefile *before* switching are not recalled, so starting in `keep-in-ram` from `DriverEntry` (before the post-boot compression burst) keeps MC working set close to MC virtual size from the start | `0` | not set by `patch_sizes.ps1` (set manually; `install.ps1` and `patch_sizes.ps1` leave it untouched; `uninstall.ps1` removes it) |
 
 Legacy names `StoreCapMB`, `VspfCapPages` and `LZ4Only` are **not read** by the driver.
 `install.ps1` removes all three on install, `patch_sizes.ps1` removes all three as well, and
@@ -280,45 +284,49 @@ Lifting `MaxStoreSizeMB` costs non-paged pool for the per-store region pointer t
 (`MaxStoreSizeMB × 8` pointers × 8 bytes): 8 MB at 128 GB, 32 MB at 512 GB (32 GB RAM),
 64 MB at 1 TB (≥ 64 GB RAM) — see the header of `patch_sizes.ps1`.
 
-## zstdctl
+## zstdmemctl
 
-`zstdctl.exe [outfile]` or `zstdctl.exe mode` — read driver counters (default output
-`C:\zstdctl.txt`). Keys printed:
+`zstdmemctl.exe [outfile]` or `zstdmemctl.exe mode` — read driver counters (default output
+`C:\zstdmemctl.txt`). Keys printed:
 
 - line 1: `comp_calls` / `comp_bytes` / `comp_err` (zstd compress; `comp_err` counts wrapper
   non-compressed returns — mostly pages that could not be compressed within the output cap and
   are stored uncompressed by the kernel, plus rare context-wait/failure returns that likewise
   fall back; not an error status), `dec_calls` / `dec_bytes` / `dec_err` (zstd decompress),
   `level`, `ntbase`.
-- line 2: `pc_calls`, `lz4_fallback_calls` (LZ4 fallback reads of non-zstd pages, was `fb_calls`),
-  `lz4_fallback_errors` (LZ4 fallback errors, was `fb_err`), `context_wait_failures` (DCtx slot
-  acquisition failures after bounded retry, was `slot_miss`), `hc_calls` / `hc_dict_calls` /
-  `hc_err` (HC / HC+dict wrapper calls and errors), `last_zerr` etc.
-- line 3: `ks4` (first byte at the `MiTrimOrAgeWorkingSet` entry: `e9` = trim trampoline jump installed,
-  `0` when not installed), `ks_old` (legacy field label for pre-patch `SmPartition+0x8B4` size value, same as
-  `BootStatus` `prev_store_mb`), `ks_now` (current `SmPartition+0x8B4` value), `ks_clamp` / `ks_chk`
-  (size-limit immediate values, hex) and `trim_skip` (**live numeric trim mode**:
-  `0` = `normal`, `1` = `keep-in-ram`). Unlike `BootStatus`'s `trim_mode`, `trim_skip` reflects
-  runtime switches immediately.
+- line 2: `dict_prefix_compress_calls` (dict-prefix compression path calls),
+  `lz4_fallback_calls` (LZ4 fallback reads of non-zstd pages — a count of reads, not an error),
+  `lz4_fallback_errors` (LZ4 fallback errors; acceptance error counter, must be `0`),
+  `context_wait_failures` (DCtx slot acquisition failures after bounded retry; acceptance error
+  counter, must be `0`), `hc_calls` / `hc_dict_calls` / `hc_err` (HC / HC+dict wrapper calls and
+  wrapper non-compressed returns, analogous to `comp_err`), `last_zerr` (last zstd decode error
+  code, `0` when none), `last_srcsize`, `last_src8` (hex), `last_flags`.
+- line 3: `prev_store_mb` (pre-patch `SmPartition+0x8B4` store size value in decimal MB, same as
+  `BootStatus` `prev_store_mb`), `current_store_mb` (current `SmPartition+0x8B4` value in decimal MB),
+  `store_clamp_immediate` / `store_check_immediate` (size-limit immediate values, hex),
+  `trim_entry_first_byte` (first byte at the `MiTrimOrAgeWorkingSet` entry, hex: `e9` = trim
+  trampoline jump installed, `0` when not installed) and `trim_mode` (**live trim mode string**:
+  `normal` or `keep-in-ram`). Unlike `BootStatus`'s `trim_mode`, the live stats `trim_mode`
+  reflects runtime switches immediately.
 
-Runtime toggles: `zstdctl mode normal` and `zstdctl mode keep-in-ram` (optional `[outfile]`)
+Runtime toggles: `zstdmemctl mode normal` and `zstdmemctl mode keep-in-ram` (optional `[outfile]`)
 set `g_mc_trim_mode` to `0` / `1` (`.text` is not rewritten) and exit `0` on success, `1` on
 IOCTL failure. The boot default is **`normal`** unless `Parameters\KeepInRam=1` selected
 `keep-in-ram` at boot. They fail cleanly when the trim trampoline is
 not installed (e.g. `UseOriginalLz4` mode, compression rollback or partial decompression-hook
-failure where `trim_hook=0`), leaving `trim_skip=0`. `ts0`, `ts1`, `ts2`, `wt0/wt1` and `oc0/oc1` are **removed**: they print an error
+failure where `trim_hook=0`), leaving `trim_mode=normal` in live stats. `ts0`, `ts1`, `ts2`, `wt0/wt1` and `oc0/oc1` are **removed**: they print an error
 and exit `2` before opening the device or creating any output file. An unknown argument after
-`mode` (e.g. `zstdctl mode ts0` or `zstdctl mode bogus`) also exits `2`. Direct `IOCTL_SET_MODE`
+`mode` (e.g. `zstdmemctl mode ts0` or `zstdmemctl mode bogus`) also exits `2`. Direct `IOCTL_SET_MODE`
 calls with values other than `0`/`1` are rejected with `STATUS_INVALID_PARAMETER` when the trim
 trampoline is installed (`trim_hook=1`), and with `STATUS_INVALID_DEVICE_REQUEST` when `trim_hook=0`
-(both fail the IOCTL, so `zstdctl mode` exits `1`). `ws` and `wd <sec>` are debug commands for driver IOCTLs compiled in
+(both fail the IOCTL, so `zstdmemctl mode` exits `1`). `ws` and `wd <sec>` are debug commands for driver IOCTLs compiled in
 only with `-DZP_DEBUG_IOCTLS`; in the default driver build those IOCTLs are not handled and
-`zstdctl ws` / `zstdctl wd` write a `fail` message and exit `1` (no driver state changed).
+`zstdmemctl ws` / `zstdmemctl wd` write a `fail` message and exit `1` (no driver state changed).
 
-The control device `\Device\ZstdPoc` is created with an explicit DACL granting only SYSTEM and
+The control device `\Device\ZstdMem` is created with an explicit DACL granting only SYSTEM and
 Administrators full access (SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`, protected DACL) **and**
 `FILE_DEVICE_SECURE_OPEN` in `IoCreateDevice`, so the same DACL also applies to relative opens
-of the device namespace such as `\\.\ZstdPoc\anything` (non-admin users cannot bypass the
+of the device namespace such as `\\.\ZstdMem\anything` (non-admin users cannot bypass the
 ACL via a trailing path).
 
 ## Measured results
@@ -333,9 +341,9 @@ in every precheck).
 - **Measured build for the 25 runs:** signed `fd793d2` (`.sys` SHA-256
   `6193AC3E353478359AF7D366B444E3AAB5DB8691FD0B65C4E593CF9F89256B4B`), before the renames and
   before `ts2` was removed. That is why `ts0`, `ts1` and the since-removed `ts2` appear in the raw
-  group labels below (mapped to `normal`, `keep-in-ram` and removed `ts2`). The post-rename package's
-  own verification is reported separately under **VM verification of the previous post-rename
-  build** below — these two sets are not mixed.
+  group labels below (mapped to `normal`, `keep-in-ram` and removed `ts2`). Verification records of
+  earlier package builds are archived verbatim under [Historical verification
+  records](#historical-verification-records-pre-rename-builds) below — these two sets are not mixed.
 - **Repetitions and randomization:** **5 rounds × 5 groups = 25 runs**, each group once per round
   in randomized order (seed `20261229`, recorded in advance), **each run after a fresh reboot**
   with ≥90 s of settling before precheck (measured precheck boot age 93–106 s). All 25 runs
@@ -467,6 +475,84 @@ Judgment table vs native LZ4 (`<10 %` median difference **and** overlapping rang
 | R5 #4 | `keep-in-ram` | 0.60 / 69.90 | 1.20 / 22.50 | 0.60 / 78.80 | 0.5 | 7.6 | 1,076,570 |
 | R5 #5 | `UseOriginalLz4` | 0.60 / 24.90 | 1.10 / 16.00 | 0.60 / 147.40 | 142.8 | 466.4 | 0 |
 
+## New vs old names
+
+Windows kernel symbol names (e.g. `MiTrimOrAgeWorkingSet`, `LZ4_compress_fast_extState_fastReset`,
+`RtlLz4HCCompress`, `SmPartition`, `PspSystemPartition`) are **unchanged**. Only this project's own
+names, interfaces and stat output keys were renamed. Old names appear only in this name-mapping
+table, in explicitly marked legacy-migration code, and verbatim inside [Historical verification
+records](#historical-verification-records-pre-rename-builds) and [Historical
+results](#historical-results-superseded-or-non-equivalent-measurements).
+
+| Area | Old name | Current name / behavior |
+|---|---|---|
+| Project name | `zstdpoc` | **MemCompression++** (driver binary `zstdmem.sys`) |
+| Project status wording | `PoC` / `Proof of concept` | `experimental` (`Experimental driver` / `Experimental build`) |
+| Driver binary | `zstdpoc.sys` (`build/zstdpoc.sys`, `System32\drivers\zstdpoc.sys`) | `zstdmem.sys` (`build/zstdmem.sys`, `System32\drivers\zstdmem.sys`) |
+| Service name | `zstdpoc` | `zstdmem` (`sc query zstdmem`, `sc stop zstdmem`, etc.) |
+| Driver source file | `src/zstdpoc.c` | `src/zstdmem.c` (renamed with `git mv`) |
+| Control tool source | `src/zstdctl.c` | `src/zstdmemctl.c` (renamed with `git mv`) |
+| Control tool binary / CLI | `zstdctl` / `zstdctl.exe` | `zstdmemctl` / `zstdmemctl.exe` |
+| Device name | `\Device\ZstdPoc` | `\Device\ZstdMem` |
+| DOS symbolic link / Win32 open path | `\DosDevices\ZstdPoc` / `\\.\ZstdPoc` (`\\.\ZstdPoc\x`) | `\DosDevices\ZstdMem` / `\\.\ZstdMem` (`\\.\ZstdMem\x`) |
+| Status registry key | `HKLM\SOFTWARE\ZstdPoc` (value `Status`) | `HKLM\SOFTWARE\ZstdMem` (value `Status`) |
+| Service registry path | `HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc` | `HKLM\SYSTEM\CurrentControlSet\Services\zstdmem` |
+| Parameters registry path | `HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters` | `HKLM\SYSTEM\CurrentControlSet\Services\zstdmem\Parameters` |
+| Default stats output file | `C:\zstdctl.txt` | `C:\zstdmemctl.txt` |
+| Test signing certificate example | `CN=zstdpoc-test` (`zstdpoc-test.cer`) | `CN=zstdmem-test` (`zstdmem-test.cer`) |
+| Stat key (stats line 2) | `pc_calls` | `dict_prefix_compress_calls` |
+| Stat key (stats line 3) | `ks_old` | `prev_store_mb` (decimal MB, same value as `BootStatus` `prev_store_mb`) |
+| Stat key (stats line 3) | `ks_now` | `current_store_mb` (decimal MB) |
+| Stat key (stats line 3) | `ks_clamp` | `store_clamp_immediate` (hex) |
+| Stat key (stats line 3) | `ks_chk` | `store_check_immediate` (hex) |
+| Stat key (stats line 3) | `ks4` | `trim_entry_first_byte` (hex `e9`/`0`) |
+| Stat key (stats line 3) | `trim_skip` (numeric `0`/`1`) | `trim_mode` (string `normal`/`keep-in-ram`, live value) |
+| CLI mode command | `zstdctl ts0` | `zstdmemctl mode normal` (also boot default `normal`) |
+| CLI mode command | `zstdctl ts1` | `zstdmemctl mode keep-in-ram` |
+| Removed mode | `zstdctl ts2` / trim mode value `2` | Removed; CLI exits `2`; `IOCTL_SET_MODE` values `>= 2` rejected with `STATUS_INVALID_PARAMETER` (`trim_hook=1`) or `STATUS_INVALID_DEVICE_REQUEST` (`trim_hook=0`) |
+| CLI query | `zstdctl` (stats) | `zstdmemctl [outfile]` or `zstdmemctl mode` (both dump counters) |
+| Registry value | `StoreCapMB` | `MaxStoreSizeMB` (`install.ps1`/`patch_sizes.ps1` clean `StoreCapMB`) |
+| Registry value | `VspfCapPages` | `MaxStorePagefilePages` (`install.ps1`/`patch_sizes.ps1` clean `VspfCapPages`) |
+| Registry value | `LZ4Only` | `UseOriginalLz4` (`install.ps1`/`patch_sizes.ps1` clean `LZ4Only`; `install.ps1` keeps `UseOriginalLz4`) |
+| Stat key | `fb_calls` | `lz4_fallback_calls` (count of LZ4 fallback reads, not an error) |
+| Stat key | `fb_err` | `lz4_fallback_errors` (acceptance error counter, must be 0) |
+| Stat key | `slot_miss` | `context_wait_failures` (acceptance error counter, must be 0) |
+| `BootStatus` value | `RSDS_MISMATCH` | `KERNEL_BUILD_MISMATCH` (field `status=KERNEL_BUILD_MISMATCH`) |
+| `BootStatus` field | `DONE` (bare token) | `status=DONE` (and other `status=<code>` values on failure) |
+| `BootStatus` field | `rsds` | `kernel_match` (`kernel_match=ok`) |
+| `BootStatus` field | `lk` | `page_locked` (`0` or `1`) |
+| `BootStatus` field | `f` | `site_rvas` (4 call-site RVAs; order documented above) |
+| `BootStatus` field | `n` / `nd` | `cctx` / `dctx` |
+| `BootStatus` field | `csz` / `dsz` | `cctx_bytes` / `dctx_bytes` |
+| `BootStatus` field | `p=111111` (6-bit per-hook bitmap, order `sf,sc,sd,sq,sh,shp`) | `codec_hooks=6/6` (**count** of active codec hooks out of 6 — not a per-site bitmap; `codec_hooks=2/6` = only the 2 decompression hooks active) |
+| `BootStatus` field | `ks` (combined count of size + trim sites, 3 or 4) | split into `limits=N/3` (size-limit immediates) and `trim_hook=0/1` |
+| `BootStatus` field | `mode` / `lz4only` | `use_original_lz4` (`0`/`1`) + `trim_mode` + `codec_hooks` (`mode=lz4only` → `use_original_lz4=1`; `mode=comp_rb` → `rollback=1` with `codec_hooks=2/6`; `mode=dec_partial` → `rollback=0`, `trim_hook=0` with `codec_hooks=1/6` (`status=DONE`) when one decompression hook remained, or `codec_hooks=0/6` with `status=FAIL_PATCH` and `DriverEntry` failure when no call-site or trim-entry write was ever attempted (`g_any_hook_written=0`)) |
+| `BootStatus` field | `rb` | `rollback` |
+| `BootStatus` field | `mb` / `vp` (hex) | `max_store_mb` / `max_vspf_pages` (decimal) |
+| `BootStatus` field | `ksold` | `prev_store_mb` (decimal) |
+| `BootStatus` field | `ks` (patched-site count, 3 or 4) | `trim_hook` (`1`/`0`); live trim-entry first byte is in `zstdmemctl` `trim_entry_first_byte` |
+| `BootStatus` field | `dev` / `sym` | `device_status` / `symlink_status` |
+| `BootStatus` field | `trim_mode` | `trim_mode` (same name; records `normal` or `keep-in-ram` at boot; runtime switches visible in live `zstdmemctl` `trim_mode`) |
+| Internal C global | `g_trim_skip` | `g_mc_trim_mode` |
+| Internal C functions | `ZcCompress0` / `ZcCompressP` | `zstd_compress` / `zstd_compress_dict` |
+| Internal C functions | `ZcCompressHC` / `ZcCompressHCP` | `zstd_compress_hc` / `zstd_compress_hc_dict` |
+| Internal C functions | `ZcDecompress0` / `ZcDecompressP` | `zstd_page_decompress` / `zstd_page_decompress_dict` |
+| Internal C site variables | `sf` / `sc` / `sd` / `sq` / `sh` / `shp` | `site_compress_fast_reset` / `site_compress_dict_prefix` / `site_decompress` / `site_decompress_dict_prefix` / `site_compress_hc` / `site_compress_hc_dict_prefix` |
+
+Note: unrelated same-named local variables that were never hook-site labels (PE section header
+pointer `sh` in `zp_text_init` and security descriptor pointer `sd` in device-ACL setup) were
+intentionally left untouched by the internal rename. Stat struct field order and field sizes
+are unchanged, so `IOCTL_GET_STATS` keeps the exact same binary layout.
+
+## Historical verification records (pre-rename builds)
+
+> **Historical record — old names intentionally retained:** the two subsections below are
+> records of VM verification runs performed **before** the `zstdmem` / MemCompression++ rename
+> (on the earlier `zstdpoc` packages). Old names such as `zstdpoc`, `ZstdPoc`, `zstdctl`,
+> `trim_skip` and phrases like "this review round" (referring to that earlier review round) are
+> preserved **unchanged** in the records below for traceability and refer to the legacy names in
+> [New vs old names](#new-vs-old-names), **not** to the current `zstdmem` package.
+
 ### VM verification of the previous post-rename build (`916e42b`, pre-review-round package)
 
 The runs in this subsection were executed **before this review round's four commits**, on the
@@ -550,7 +636,7 @@ After verification the VM was restored to the official driver, `UseOriginalLz4` 
 `AutomaticManagedPagefile=True` and `Start=0` and rebooted cleanly (`status=DONE codec_hooks=6/6`,
 `trim_mode=normal`, no new crash events).
 
-### VM verification of this review-round package (KeepInRam, MDL/failure-path hardening, installer)
+### VM verification of the pre-rename review-round package (KeepInRam, MDL/failure-path hardening, installer)
 
 All results below are from this review round's commits on `zstd-hardening`, on the same
 3 GB RAM / 8 vCPU VM with **fixed 16 GB pagefile** for A+B (`C:\pagefile.sys` 16384/16384 MB).
@@ -666,53 +752,11 @@ probe driver unloaded and deleted (`sc query zpreprobe` fails and module absent 
 `EnumDeviceDrivers`), and cleanly rebooted into `status=DONE codec_hooks=6/6 limits=3/3 trim_hook=1
 trim_mode=normal` with all error counters `0` and unchanged crash counts.
 
-## New vs old names
-
-Windows kernel symbol names (e.g. `MiTrimOrAgeWorkingSet`, `LZ4_compress_fast_extState_fastReset`,
-`RtlLz4HCCompress`, `SmPartition`, `PspSystemPartition`) are **unchanged**. Only this project's own
-interfaces and identifiers were renamed:
-
-| Area | Old name | Current name / behavior |
-|---|---|---|
-| CLI mode command | `zstdctl ts0` | `zstdctl mode normal` (also boot default `normal`) |
-| CLI mode command | `zstdctl ts1` | `zstdctl mode keep-in-ram` |
-| Removed mode | `zstdctl ts2` / trim mode value `2` | Removed; CLI exits `2`; `IOCTL_SET_MODE` values `>= 2` rejected with `STATUS_INVALID_PARAMETER` (`trim_hook=1`) or `STATUS_INVALID_DEVICE_REQUEST` (`trim_hook=0`) |
-| CLI query | `zstdctl` (stats) | `zstdctl [outfile]` or `zstdctl mode` (both dump counters) |
-| Registry value | `StoreCapMB` | `MaxStoreSizeMB` (install/`patch_sizes` scripts clean `StoreCapMB`) |
-| Registry value | `VspfCapPages` | `MaxStorePagefilePages` (scripts clean `VspfCapPages`) |
-| Registry value | `LZ4Only` | `UseOriginalLz4` (`install.ps1`/`patch_sizes.ps1` clean `LZ4Only`; `install.ps1` keeps `UseOriginalLz4`) |
-| `zstdctl` stat key | `fb_calls` | `lz4_fallback_calls` (count of LZ4 fallback reads, not an error) |
-| `zstdctl` stat key | `fb_err` | `lz4_fallback_errors` (acceptance error counter, must be 0) |
-| `zstdctl` stat key | `slot_miss` | `context_wait_failures` (acceptance error counter, must be 0) |
-| `zstdctl` stat key | `trim_skip` | **Unchanged** (`0` = `normal`, `1` = `keep-in-ram`, live value) |
-| `BootStatus` value | `RSDS_MISMATCH` | `KERNEL_BUILD_MISMATCH` (field `status=KERNEL_BUILD_MISMATCH`) |
-| `BootStatus` field | `DONE` (bare token) | `status=DONE` (and other `status=<code>` values on failure) |
-| `BootStatus` field | `rsds` | `kernel_match` (`kernel_match=ok`) |
-| `BootStatus` field | `lk` | `page_locked` (`0` or `1`) |
-| `BootStatus` field | `f` | `site_rvas` (4 call-site RVAs; order documented above) |
-| `BootStatus` field | `n` / `nd` | `cctx` / `dctx` |
-| `BootStatus` field | `csz` / `dsz` | `cctx_bytes` / `dctx_bytes` |
-| `BootStatus` field | `p=111111` (6-bit per-hook bitmap, order `sf,sc,sd,sq,sh,shp`) | `codec_hooks=6/6` (**count** of active codec hooks out of 6 — not a per-site bitmap; `codec_hooks=2/6` = only the 2 decompression hooks active) |
-| `BootStatus` field | `ks` (combined count of size + trim sites, 3 or 4) | split into `limits=N/3` (size-limit immediates) and `trim_hook=0/1` |
-| `BootStatus` field | `mode` / `lz4only` | `use_original_lz4` (`0`/`1`) + `trim_mode` + `codec_hooks` (`mode=lz4only` → `use_original_lz4=1`; `mode=comp_rb` → `rollback=1` with `codec_hooks=2/6`; `mode=dec_partial` → `rollback=0`, `trim_hook=0` with `codec_hooks=1/6` (`status=DONE`) when one decompression hook remained, or `codec_hooks=0/6` with `status=FAIL_PATCH` and `DriverEntry` failure when no call-site or trim-entry write was ever attempted (`g_any_hook_written=0`)) |
-| `BootStatus` field | `rb` | `rollback` |
-| `BootStatus` field | `mb` / `vp` (hex) | `max_store_mb` / `max_vspf_pages` (decimal) |
-| `BootStatus` field | `ksold` | `prev_store_mb` (decimal) |
-| `BootStatus` field | `ks` (patched-site count, 3 or 4) | `trim_hook` (`1`/`0`); `zstdctl` `ks4` (`e9`/`0` first byte) is unchanged |
-| `BootStatus` field | `dev` / `sym` | `device_status` / `symlink_status` |
-| `BootStatus` field | `trim_mode` | `trim_mode` (same name; records `normal` or `keep-in-ram` at boot; runtime switches visible in `zstdctl` `trim_skip`) |
-| Internal C global | `g_trim_skip` | `g_mc_trim_mode` |
-| Internal C functions | `ZcCompress0` / `ZcCompressP` | `zstd_compress` / `zstd_compress_dict` |
-| Internal C functions | `ZcCompressHC` / `ZcCompressHCP` | `zstd_compress_hc` / `zstd_compress_hc_dict` |
-| Internal C functions | `ZcDecompress0` / `ZcDecompressP` | `zstd_page_decompress` / `zstd_page_decompress_dict` |
-| Internal C site variables | `sf` / `sc` / `sd` / `sq` / `sh` / `shp` | `site_compress_fast_reset` / `site_compress_dict_prefix` / `site_decompress` / `site_decompress_dict_prefix` / `site_compress_hc` / `site_compress_hc_dict_prefix` |
-
-Note: unrelated same-named local variables that were never hook-site labels (PE section header
-pointer `sh` in `zp_text_init` and security descriptor pointer `sd` in device-ACL setup) were
-intentionally left untouched by the internal rename.
-
 ## Historical results (superseded or non-equivalent measurements)
 
+> **Historical record — old names intentionally retained:** old interface and device names
+> from earlier builds (including `zstdctl` and `\\.\ZstdPoc` below) are preserved verbatim.
+>
 These older numbers are kept for traceability only and are **not** the current benchmark baseline.
 They used different builds, an **auto-managed pagefile** (commit limit starting at 4350.7 MB and
 auto-expanding via pagefile growth to ~10.8 GB), or earlier `BootStatus` formats.
