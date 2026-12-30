@@ -155,7 +155,9 @@ leave a bare unregistered service key; `Type=1`, `ErrorControl=1`, `Start=0`,
 `ImagePath=\SystemRoot\System32\drivers\zstdmem.sys` `ExpandString`), removes legacy parameter values (`StoreCapMB`, `VspfCapPages`, `LZ4Only`) and
 stale `BootStatus`, and runs `patch_sizes.ps1` to write `MaxStoreSizeMB` and
 `MaxStorePagefilePages` derived from RAM. `UseOriginalLz4` and `KeepInRam` are current parameters and are left
-untouched by `install.ps1`. It does not touch PatchGuard. `install.ps1` is saved as
+untouched by `install.ps1` (if a pre-rename legacy service is detected on the machine, `install.ps1`
+automatically migrates it, preserves those two settings, and requires a reboot — see
+[New vs old names](#new-vs-old-names)). It does not touch PatchGuard. `install.ps1` is saved as
 **UTF-8 with BOM** so Windows PowerShell 5.1 on non-UTF-8 system code pages (e.g. Chinese
 GBK, ACP 936) decodes the `测试签名` / `是` match literals correctly instead of garbling
 them.
@@ -234,7 +236,9 @@ once at `DriverEntry`):
 powershell -ExecutionPolicy Bypass -File uninstall.ps1   # admin; reboot afterwards
 ```
 
-`uninstall.ps1` calls `sc.exe stop` / `sc.exe delete` for `zstdmem`, removes its `Parameters`
+`uninstall.ps1` cleans both the `zstdmem` installation and any pre-rename legacy
+installation (dual-name cleanup details are listed in [New vs old names](#new-vs-old-names));
+it calls `sc.exe stop` / `sc.exe delete` for `zstdmem`, removes its `Parameters`
 subkey (including `KeepInRam`, `UseOriginalLz4` and all legacy values), the `BootStatus` value,
 `HKLM\SOFTWARE\ZstdMem` and the service key, and removes `System32\drivers\zstdmem.sys`.
 It tries a direct `Remove-Item` first; if the driver image is still occupied by the running
@@ -538,6 +542,44 @@ results](#historical-results-superseded-or-non-equivalent-measurements).
 | Internal C functions | `ZcCompressHC` / `ZcCompressHCP` | `zstd_compress_hc` / `zstd_compress_hc_dict` |
 | Internal C functions | `ZcDecompress0` / `ZcDecompressP` | `zstd_page_decompress` / `zstd_page_decompress_dict` |
 | Internal C site variables | `sf` / `sc` / `sd` / `sq` / `sh` / `shp` | `site_compress_fast_reset` / `site_compress_dict_prefix` / `site_decompress` / `site_decompress_dict_prefix` / `site_compress_hc` / `site_compress_hc_dict_prefix` |
+
+### Upgrading from a pre-rename `zstdpoc` installation (migration)
+
+When `install.ps1` detects a legacy `zstdpoc` service (`sc query zstdpoc` succeeds or the
+`HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc` key exists), before installing `zstdmem` it:
+
+1. Reads and remembers the user's `UseOriginalLz4` and `KeepInRam` DWORD values from
+   `HKLM\SYSTEM\CurrentControlSet\Services\zstdpoc\Parameters` (absent values stay absent; explicit `0` is preserved as `0`).
+2. Runs `sc.exe stop zstdpoc` and `sc.exe delete zstdpoc` (the loaded kernel image itself stays in memory
+   until reboot because `DriverUnload` is `NULL`), and removes the legacy `Parameters` subkey and values,
+   `BootStatus`, the `Services\zstdpoc` service key, and `HKLM\SOFTWARE\ZstdPoc` (including `Status`).
+3. Removes `System32\drivers\zstdpoc.sys` (and any leftover `zstdpoc.prev.*.sys`). If `zstdpoc.sys` cannot
+   be deleted directly because it is occupied, it is **renamed inside `drivers`** to
+   `zstdpoc.prev.<8hex>.sys` and scheduled for deletion at next reboot via `MoveFileEx` with a real
+   `IntPtr.Zero` `lpNewFileName` **on that `.prev` path only**. Deletion is **never** scheduled on the
+   original `zstdpoc.sys` file name. Nothing is moved to `%TEMP%`.
+4. Installs `zstdmem` normally, runs `patch_sizes.ps1`, and then writes the saved `UseOriginalLz4` and
+   `KeepInRam` values into `HKLM\SYSTEM\CurrentControlSet\Services\zstdmem\Parameters`.
+5. Prints `REBOOT REQUIRED` (both a `Write-Warning` and a plain console line) and exits `0`.
+
+After the required reboot, the legacy `zstdpoc` service no longer exists, `zstdpoc.sys` is not loaded
+(and `.prev` images scheduled for deletion are gone), and only `zstdmem` loads with the preserved
+settings. If the driver was running in `normal` mode with `KeepInRam=1` unset, a legacy boot with
+`KeepInRam` unset stays `normal`; if `KeepInRam=1` or `UseOriginalLz4=1` was set, the new `zstdmem`
+boots into the exact same mode (`trim_mode=keep-in-ram` for `KeepInRam=1`, `use_original_lz4=1` with
+`trim_mode=normal` and `trim_hook=0` for `UseOriginalLz4=1`).
+
+### `uninstall.ps1` dual-name cleanup (`zstdmem` and `zstdpoc`)
+
+`uninstall.ps1` always cleans **both** the current `zstdmem` installation and a pre-rename `zstdpoc`
+installation (even if only one of them is present): for **each** name (`zstdmem` and `zstdpoc`) it runs
+`sc.exe stop` / `sc.exe delete`, removes `Parameters` and its values, `BootStatus`, the service key
+under `HKLM\SYSTEM\CurrentControlSet\Services\`, and `HKLM\SOFTWARE\ZstdMem` / `HKLM\SOFTWARE\ZstdPoc`
+(including `Status`), and removes `System32\drivers\zstdmem.sys` / `System32\drivers\zstdpoc.sys` using
+the same rule: direct `Remove-Item` first; if occupied, rename inside `drivers` to
+`<name>.prev.<8hex>.sys` and call `MoveFileEx(IntPtr.Zero, MOVEFILE_DELAY_UNTIL_REBOOT)` on the renamed
+`.prev` file **only** — never scheduling deletion of an original `.sys` file name, so uninstalling and
+reinstalling before a reboot is safe.
 
 Note: unrelated same-named local variables that were never hook-site labels (PE section header
 pointer `sh` in `zp_text_init` and security descriptor pointer `sd` in device-ACL setup) were

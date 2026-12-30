@@ -1,4 +1,4 @@
-﻿# zstdmem uninstall (run as Administrator)
+﻿# zstdmem uninstall (also cleans pre-rename legacy installation; run as Administrator)
 #
 # NOTE: the driver has no DriverUnload routine (DriverUnload = NULL) on purpose - unloading it
 # while compressed-store pages still reference the zstd code would bugcheck (0x12B).  Therefore
@@ -71,38 +71,47 @@ function Remove-DriverImageFile([string]$Path, [string]$PrevPrefix) {
   return "renamed_to_prev_schedule_failed_win32_$win32"
 }
 
-$svc = 'HKLM:\SYSTEM\CurrentControlSet\Services\zstdmem'
-$dst = Join-Path $env:SystemRoot 'System32\drivers\zstdmem.sys'
-$dstDir = Split-Path -Parent $dst
+$ErrorActionPreference = 'Continue'
+$dstDir = Join-Path $env:SystemRoot 'System32\drivers'
 $script:fileCleanupFailed = $false
 
-sc.exe stop zstdmem 2>$null | Out-Null
-$delOut = (& sc.exe delete zstdmem 2>&1 | Out-String).Trim()
-$delRc = $LASTEXITCODE
-
-# Remove registry parameters and status values explicitly even if the service key is pending deletion.
-$par = "$svc\Parameters"
-if (Test-Path $par) {
-  foreach ($n in @('StoreCapMB', 'VspfCapPages', 'LZ4Only', 'MaxStoreSizeMB', 'MaxStorePagefilePages', 'UseOriginalLz4', 'KeepInRam')) {
-    Remove-ItemProperty -Path $par -Name $n -Force -ErrorAction SilentlyContinue
+function Clear-OneInstallation([string]$SvcName, [string]$RegSwPath, [string]$SwValueName) {
+  $svcKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $SvcName
+  $dstFile = Join-Path $dstDir ($SvcName + '.sys')
+  sc.exe stop $SvcName 2>$null | Out-Null
+  $delOut = (& sc.exe delete $SvcName 2>&1 | Out-String).Trim()
+  $delRc = $LASTEXITCODE
+  $par = "$svcKey\Parameters"
+  if (Test-Path -LiteralPath $par) {
+    foreach ($n in @('StoreCapMB', 'VspfCapPages', 'LZ4Only', 'MaxStoreSizeMB', 'MaxStorePagefilePages', 'UseOriginalLz4', 'KeepInRam')) {
+      Remove-ItemProperty -Path $par -Name $n -Force -ErrorAction SilentlyContinue
+    }
+    Remove-Item -LiteralPath $par -Recurse -Force -ErrorAction SilentlyContinue
   }
-  Remove-Item $par -Recurse -Force -ErrorAction SilentlyContinue
-}
-Remove-ItemProperty -Path $svc -Name BootStatus -Force -ErrorAction SilentlyContinue
-Remove-ItemProperty -Path 'HKLM:\SOFTWARE\ZstdMem' -Name Status -Force -ErrorAction SilentlyContinue
-Remove-Item 'HKLM:\SOFTWARE\ZstdMem' -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item $svc -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-ItemProperty -Path $svcKey -Name BootStatus -Force -ErrorAction SilentlyContinue
+  if ($RegSwPath) {
+    if ($SwValueName) { Remove-ItemProperty -Path $RegSwPath -Name $SwValueName -Force -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $RegSwPath -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  Remove-Item -LiteralPath $svcKey -Recurse -Force -ErrorAction SilentlyContinue
 
-$fileState = Remove-DriverImageFile -Path $dst -PrevPrefix 'zstdmem'
-# Also clean stale .prev images left by earlier installs (never touch the original name via MoveFileEx).
-$prevLeft = 0
-foreach ($f in @(Get-ChildItem -LiteralPath $dstDir -Filter 'zstdmem.prev.*.sys' -File -ErrorAction SilentlyContinue)) {
-  $st = Remove-DriverImageFile -Path $f.FullName -PrevPrefix 'zstdmem'
-  if ($st -like '*schedule_failed*' -or $st -like '*rename_failed*') { $prevLeft++ }
+  $fileState = Remove-DriverImageFile -Path $dstFile -PrevPrefix $SvcName
+  foreach ($f in @(Get-ChildItem -LiteralPath $dstDir -Filter ($SvcName + '.prev.*.sys') -File -ErrorAction SilentlyContinue)) {
+    $st = Remove-DriverImageFile -Path $f.FullName -PrevPrefix $SvcName
+    if ($st -like '*schedule_failed*' -or $st -like '*rename_failed*') { $script:fileCleanupFailed = $true }
+  }
+  Write-Host ("[$SvcName] sc delete exit code: " + $delRc + "  (" + $delOut + ")")
+  Write-Host ("[$SvcName] service/Parameters/BootStatus/" + $RegSwPath + " cleaned; driver file state: " + $fileState)
 }
 
-Write-Host "sc delete exit code: $delRc  ($delOut)"
-Write-Host "service/Parameters/BootStatus/HKLM\SOFTWARE\ZstdMem cleaned; driver file state: $fileState"
-Write-Host 'The running driver stays loaded until reboot (DriverUnload is NULL). Reboot to restore an unpatched kernel.'
+# Clean the current zstdmem installation.
+Clear-OneInstallation -SvcName 'zstdmem' -RegSwPath 'HKLM:\SOFTWARE\ZstdMem' -SwValueName 'Status'
+
+# === BEGIN legacy cleanup block (clean legacy pre-rename names alongside current names) ===
+$legacySvcName = 'zstdpoc'
+Clear-OneInstallation -SvcName $legacySvcName -RegSwPath 'HKLM:\SOFTWARE\ZstdPoc' -SwValueName 'Status'
+# === END legacy cleanup block ===
+
+Write-Host 'Both current and legacy installations were cleaned where present. The running driver stays loaded until reboot (DriverUnload is NULL). Reboot to restore an unpatched kernel.'
 Write-Host 'Optional: bcdedit /set testsigning off'
-if ($script:fileCleanupFailed -or $prevLeft -gt 0) { exit 1 }
+if ($script:fileCleanupFailed) { exit 1 }
