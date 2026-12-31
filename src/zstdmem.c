@@ -890,7 +890,7 @@ static ULONG find_caller(ULONG func_rva, const UCHAR *pre, ULONG prelen)
     return (n == 1) ? found : 0;
 }
 
-/* ---- Zydis-based dynamic site location (build-independent patching) ---- */
+/* ---- Zydis-based decoding helper for validating located sites (only within RSDS-whitelisted builds) ---- */
 static ZydisDecoder g_zdec;
 static int g_zdec_ok = 0;
 static void zp_zinit(void)

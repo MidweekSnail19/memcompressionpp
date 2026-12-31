@@ -924,11 +924,74 @@ pre-rename VM checks (`BootStatus` then used `rsds=ok lk=1 p=111111 mode=zstd lz
   `.text` modifications from PatchGuard. If HVCI/VBS memory integrity is enabled, hypervisor-enforced
   code-page read-only protections still apply.
 - **Still pending verification:**
-  - hour-level soaks (PatchGuard, `0xA`/`0xD1`/`0x12B`, long-term stability of both trim modes);
+  - multi-day (> 24 h) soaks, diverse physical RAM sizes / many concurrent workloads, and broader PatchGuard
+    interactions (two separate ~4 h runs — one `normal` and one `keep-in-ram` — with zero blue screens and zero
+    data/hard errors are documented below under *VM stability runs*, but do not replace multi-day coverage);
   - crafted `28 B5 2F FD`-prefixed raw LZ4 page test for the magic-collision fallback;
   - high-core-count (more than 32 logical CPUs / multi-NUMA) and Chinese-locale install script /
     testsigning detection tests (Chinese `testsigning` labels are handled in `install.ps1` but
     have not been exercised on a zh-CN system).
 - Benchmarks here used one 3 GB VM and one corpus with fixed 16 GB pagefile. Other RAM sizes,
-  pagefile configurations, corpora and kernels were not measured. Long-running stability is not
-  guaranteed. Test VM only. No warranty.
+  pagefile configurations, corpora and kernels were not measured. Long-running stability beyond
+  the two ~4 h VM runs above is not guaranteed. Test VM only. No warranty.
+
+## VM stability runs (two modes, ~4 h each)
+
+Two long-running VM runs were performed with the official build of `main`
+(`8d71610`, `zstdmem.sys` SHA256 `747B890604D8CDEE6BCF767DE1E8E0599D39A917F66A4EA729267C731B5B748E`,
+verified both on the host and inside the guest) on a 3 GB RAM / 8 vCPU test VM, with Windows Update
+paused throughout. The workload loop is the same A+B round structure (sequential and random
+4 KB anonymous page allocations plus cold-page revisit), **validating data content on every round**.
+
+| mode (`trim_mode` verified live) | duration | completed rounds | compressed calls (`comp_calls` delta of completed rounds) | decompressed calls (`dec_calls` delta of completed rounds) |
+|---|---:|---:|---:|---:|
+| `normal` (`KeepInRam` absent, default) | **14,452 s** (≈ 4.01 h) | **173** | **290,829,275** | **94,545,242** |
+| `keep-in-ram` (`KeepInRam=1` from boot) | **14,565 s** (≈ 4.05 h) | **177** | **345,633,308** | **140,060,700** |
+
+- **Errors and crashes:** data-content errors = **0**, hard error counters (`dec_err`, `lz4_fallback_errors`,
+  `context_wait_failures`) = **0** throughout both runs, and bugchecks / blue screens = **0** (Event 1001 = 8,
+  Event 41 = 20 and the set of 5 historical minidumps were unchanged from before the runs; no `MEMORY.DMP`;
+  the expected `boot_ticks` never changed during a load phase). `zstdmem` stayed loaded (`zstdmem_loaded` = 1
+  on every sample). `comp_err` / `hc_err` rose as normal fallbacks for incompressible pages (compressed size
+  above the `0xF90` target falling back to the native path), not data errors.
+- **Nonpaged pool:** **no sustained rise / leak signature was observed** in either run. For `keep-in-ram`,
+  nonpaged pool first/last 10-sample means were 122.08 MB → 131.84 MB (net +9.76 MB, range 102.54–146.05 MB;
+  second-half slope 0.71 MB/h, last-hour slope −1.04 MB/h). For `normal`, nonpaged pool stayed in a bounded
+  oscillation (range 101.7–167.3 MB; last-hour slope 2.05 MB/h, second-half slope 0.33 MB/h, below the
+  sustained-growth criteria of net > 50 MB and slopes > 5 MB/h).
+- **Host-monitor interruptions (stated explicitly for accuracy):** in **both** runs, the **host-side
+  monitoring script** stopped early, while **the load inside the VM guest ran to completion**:
+  - In the `normal` run, a host Python path-concatenation bug (`Path / 'live_' + ...` raising `TypeError`
+    swallowed by `except`) prevented the host poller from reading the guest's `status` file, so it timed out
+    ~25 minutes *after* the guest had already finished cleanly at 14,452 s and started its log-preservation
+    procedure. The guest had never stopped and no crash or error occurred.
+  - In the `keep-in-ram` run, severe **host physical-memory pressure** (~0.44 GiB free RAM on the host) caused
+    the host shell/orchestrator process to be terminated by the host tooling at `t = 14,287 s` (round 175,
+    all checks still 0). The guest-local monitor and workload runner continued independently inside the VM
+    and completed normally at 14,565 s (`COMPLETED`, 177 rounds); the full logs were then retrieved as a
+    single guest zip and all 177 rounds were audited before restoring settings.
+  - **Scope caveat:** these are **single-VM, single-workload** results on a 3 GB / 8 vCPU VM with fixed 16 GB
+    pagefile and one fixed corpus. They are **not** a general proof of stability across RAM sizes, hardware,
+    workloads, or multi-day uptimes. After all runs the VM was cleanly restored to `normal` mode,
+    `AutomaticManagedPagefile=True`, and the original Windows Update service start types (with Windows Update
+    still paused as before).
+
+## `tools/offset_finder` (offline site / offset analyzer, user-mode only)
+
+`tools/offset_finder` is a **pure user-mode, offline** helper (`tools/offset_finder/README.md` has full docs).
+Given a local `ntoskrnl.exe` and a **local** directory containing its matching `ntkrnlmp.pdb` (it refuses
+`--pdb-dir` values containing `srv*` and never downloads symbols itself), it locates the 6 codec call sites and
+target functions, `r_clamp`, `r_chk`, `r_vspf`, `r_ts`, `PspSystemPartition` and the `SmPartition` / `+0x8B4` /
+`WorkingSetType` / `MemCompression` offsets, `cave` and `cave_ts`, cross-checks Zydis disassembly against the
+PDB (or labels private structure fields **"single source only"** when absent from the public PDB), verifies the
+call-site argument preparation and `0xF90` capacity constant against a saved baseline profile, and checks every
+hard-coded byte / register / immediate / offset that the driver relies on (e.g. `r_vspf` destination must be
+`RAX` for the fixed `B8 imm32 90 90` overwrite, `r_ts` first 5 bytes must be `48 89 5C 24 10`).
+
+**"Tool says supported" does not mean "the driver supports this build".** The driver only patches
+`10.0.26100.10248` (its `g_rsds_want` RSDS GUID + Age gate); even if `offset_finder` reports `支持` for
+another kernel, the driver will refuse it with `KERNEL_BUILD_MISMATCH` unless the driver itself is adapted
+and rebuilt. **Any kernel adaptation or change must first be validated in a test VM** (with test signing,
+Secure Boot off and PatchGuard disabled, and a restorable VM snapshot) before trusting it elsewhere. Running
+`offset_finder` never loads the driver, never touches kernel memory and never touches a VM.
+
