@@ -11,7 +11,7 @@ enum {
     IDX_SM_PART_OFF, IDX_STORE_CAP_OFF,
     IDX_WS_TYPE_OFF, IDX_WS_TYPE_MASK,
     IDX_MC_OFF_M, IDX_MC_MASK, IDX_MC_OFF_EP, IDX_M_BASE_OFF,
-    IDX_CAVE,
+    IDX_CAVE, IDX_CAVE_TS,
     IDX_AUX_GETPART_FN, IDX_AUX_EP_PART_OFF,
     IDX_COUNT
 };
@@ -25,7 +25,7 @@ typedef struct {
     int candidate_count;    /* number of supporting instruction sites or matching candidates */
     int single_source_only; /* PDB has no corresponding private structure field */
     int auxiliary;          /* informational item, not part of overall verdict gate */
-    int section_ok;         /* section residency expectation satisfied (1 by default / N/A) */
+    int section_ok;         /* section residency AND driver byte/register/immediate hard constraints satisfied */
     char source[1200];      /* Zydis main source description & evidence */
     int pdb_found;
     int pdb_unique;
@@ -56,6 +56,16 @@ typedef struct {
 } OF_SITE_PREP;
 
 typedef struct {
+    const char *key;          /* stable check identifier */
+    const char *src_ref;      /* zstdmem.c line reference */
+    int passed;               /* 1 pass, 0 fail */
+    int item_index;           /* linked OF_ITEM index, or -1 for cross-cutting check */
+    uint64_t expected;        /* driver fixed/required value (0 when N/A, see detail) */
+    uint64_t actual;          /* observed value */
+    char detail[768];         /* human-readable explanation and observed bytes */
+} OF_DRV_CHECK;
+
+typedef struct {
     OF_ITEM items[IDX_COUNT];
     OF_SITE_PREP prep[6];
     uint64_t fn_rvas[6];
@@ -66,8 +76,11 @@ typedef struct {
     uint64_t d_smp_off, d_cap_off, d_ep_part_off, m_base_off, d_ws_off_val;
     char cap_const_trace[2400];      /* instruction provenance chain evidence for compression capacity constant */
     int compress_cap_sites;          /* number of compress call sites traced */
-    int overall_supported;         /* verdict: 1 => "支持", 0 => "不支持" */
-    char verdict_reasons[4096];    /* accumulated reasons when not supported */
+    OF_DRV_CHECK drv[96];            /* hard-coded driver assumptions cross-checked item by item */
+    int n_drv;
+    int drv_checks_ok;               /* 1 iff every driver hard-dependency check passed */
+    int overall_supported;           /* verdict: 1 => "支持", 0 => "不支持" (only set in compute_verdict) */
+    char verdict_reasons[4096];      /* accumulated reasons when not supported */
 } OF_RESULTS;
 
 void of_run_zydis_rules(OF_RESULTS *res);

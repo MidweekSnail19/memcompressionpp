@@ -177,7 +177,8 @@ static void item_init_defaults(OF_RESULTS *res) {
     SETMETA(IDX_MC_MASK, "MemCompression_mask", "MemCompression 位掩码");
     SETMETA(IDX_MC_OFF_EP, "MemCompression_offset_rel_eprocess", "MemCompression 标志偏移（相对 EPROCESS）");
     SETMETA(IDX_M_BASE_OFF, "m_base_offset_rel_eprocess", "m（工作集结构）相对 EPROCESS 基址偏移");
-    SETMETA(IDX_CAVE, "cave", "cave（.text 首个 >=96 字节 0xCC 填充洞）");
+    SETMETA(IDX_CAVE, "cave", "cave（第一段：.text 首个 >=96 字节 0xCC 填充洞）");
+    SETMETA(IDX_CAVE_TS, "cave_ts", "cave_ts（第二段独立 >=96 字节 0xCC 填充洞，供 trim 跳板使用）");
     SETMETA(IDX_AUX_GETPART_FN, "aux_SmpGetProcessPartition_fn", "交叉印证：分区访问函数 RVA（附加项）");
     SETMETA(IDX_AUX_EP_PART_OFF, "aux_PartitionObject_off", "交叉印证：分区对象指针字段偏移（相对 EPROCESS，附加项）");
 #undef SETMETA
@@ -354,7 +355,7 @@ static void find_r_clamp(uint64_t *out_rva, uint64_t *out_imm, int *found, int *
         of_fmt(cands[0], b0, sizeof(b0));
         of_fmt(cands[0] + 5, b1, sizeof(b1));
         of_fmt(of_next_ins(cands[0] + 5), b2, sizeof(b2));
-        snprintf(srcbuf, srclen, "Zydis 语义匹配（全可执行段唯一 %d 处）：5字节 MOV r32,imm32 + CMP r64,r64 + CMOVNB（同寄存器数据流，其它寄存器/立即数通配）+ XOR r32；imm 从 MOV 操作数读出=0x%llX。RVA=0x%llX: %s ; %s ; %s（驱动补丁写 r_clamp+1 立即数）",
+        snprintf(srcbuf, srclen, "Zydis 语义匹配（全可执行段唯一 %d 处）：5字节 MOV r32,imm32（随后核对机器码 B8+r 无 REX 前缀与 imm==0x40000 保证 imm32 在 r_clamp+1）+ CMP r64,r64 + CMOVNB（同寄存器数据流）+ XOR r32；imm 从 MOV 操作数读出=0x%llX（另须满足驱动 0x40000 立即数硬核对，见 driver_hard_checks）。RVA=0x%llX: %s ; %s ; %s（驱动补丁写 r_clamp+1 立即数）",
                  n, (unsigned long long)imms[0], (unsigned long long)cands[0], b0, b1, b2);
     } else {
         snprintf(srcbuf, srclen, "Zydis 语义匹配候选数=%d（要求唯一=1，不猜测）", n);
@@ -412,7 +413,7 @@ static void find_r_chk(uint64_t r_clamp_imm, int rcl_ok, uint64_t *out_rva, uint
         of_fmt(cands[0], b0, sizeof(b0));
         of_fmt(cands[0] + 2, b1, sizeof(b1));
         of_fmt(of_next_ins(cands[0] + 2), b2, sizeof(b2));
-        snprintf(srcbuf, srclen, "Zydis 语义匹配（全可执行段唯一 %d 处）：DEC r32（len=2，r_chk 指向 DEC 指令本身）+ CMP r32,imm（在 r_chk+2，len=5，imm 从操作数读出=0x%llX，且满足 imm+1 == r_clamp 上限 0x%llX）+ Jcc。RVA=0x%llX: %s ; %s ; %s（驱动补丁写 r_chk+3 立即数）",
+        snprintf(srcbuf, srclen, "Zydis 语义匹配（全可执行段唯一 %d 处）：DEC r32（len=2，r_chk 指向 DEC 指令本身）+ CMP r32,imm（随后核对机器码 0x3D 在 r_chk+2 及 imm==0x3FFFF，len=5，imm 恰在 r_chk+3 由操作数读出=0x%llX，且满足 imm+1 == r_clamp 上限 0x%llX）+ Jcc。RVA=0x%llX: %s ; %s ; %s（驱动补丁写 r_chk+3 立即数）",
                  n, (unsigned long long)cimms[0], (unsigned long long)r_clamp_imm, (unsigned long long)cands[0], b0, b1, b2);
     } else {
         snprintf(srcbuf, srclen, "Zydis 语义匹配候选数=%d（要求唯一=1，不猜测）", n);
@@ -426,6 +427,9 @@ int of_match_vspf_shape(uint64_t p) {
     ZydisDecodedOperand o6[ZYDIS_MAX_OPERAND_COUNT], o7[ZYDIS_MAX_OPERAND_COUNT], o8[ZYDIS_MAX_OPERAND_COUNT], o9[ZYDIS_MAX_OPERAND_COUNT];
     int l0 = of_dec(p, &i0, o0);
     if (l0 != 7 || i0.mnemonic != ZYDIS_MNEMONIC_MOV) return 0;
+    /* First match pure data-flow shape (7-byte MOV r64,[rbase+disp]); the driver patch constraint
+     * (destination register MUST be RAX, machine bytes 48 8B with ModRM.reg=0, len 7) is enforced by
+     * run_driver_hard_assumptions and section_ok so diagnostics report 'dest != RAX' explicitly. */
     if (o0[0].type != ZYDIS_OPERAND_TYPE_REGISTER || o0[0].size != 64) return 0;
     if (o0[1].type != ZYDIS_OPERAND_TYPE_MEMORY || o0[1].size != 64 || o0[1].mem.index != ZYDIS_REGISTER_NONE || o0[1].mem.base == ZYDIS_REGISTER_RIP) return 0;
     ZydisRegister rdst = of_fullreg(o0[0].reg.value);
@@ -502,7 +506,7 @@ static void find_r_vspf(uint64_t *out_rva, int *found, int *unique, int *count, 
             if (w > 0) pp += (size_t)w;
             cur = of_next_ins(cur);
         }
-        snprintf(srcbuf, srclen, "Zydis 语义匹配（全可执行段唯一 %d 处）：10 条指令数据流模板——7字节 MOV r64,[rbase+disp]（长度=7 对应驱动 7B 覆写约束）+ MOV r32,[rbase+disp2]（同 rbase）+ ADD r64,imm + AND r64,imm + CMP r64,r64 + CMOVBE r32,r32 + CMP r32,r32 + Jcc + CMP [rbase+disp3],imm（同 rbase 内存与立即数比较）+ Jcc。位移、立即数与具体寄存器名全部通配，仅约束数据流角色一致。RVA=0x%llX: %s | %s | %s | %s | %s | %s || 后续: %s",
+        snprintf(srcbuf, srclen, "Zydis 语义匹配（全可执行段唯一 %d 处）：10 条指令数据流模板——7字节 MOV rax,[rbase+disp]（强制目标寄存器为 RAX、机器码 48 8B 且 ModRM.reg=0、长度恰为 7 字节，确保驱动 B8 imm32 90 90 覆写后恰为 mov eax,imm32 且不残留 REX 前缀）+ MOV r32,[rbase+disp2]（同 rbase）+ ADD r64,imm + AND r64,imm + CMP r64,r64 + CMOVBE r32,r32 + CMP r32,r32 + Jcc + CMP [rbase+disp3],imm（同 rbase 内存与立即数比较）+ Jcc。位移、立即数与其它寄存器名通配。RVA=0x%llX: %s | %s | %s | %s | %s | %s || 后续: %s",
                  n, (unsigned long long)cands[0], b[0], b[1], b[2], b[3], b[4], b[5], post);
     } else {
         snprintf(srcbuf, srclen, "Zydis 语义匹配候选数=%d（要求唯一=1，不猜测）", n);
@@ -536,13 +540,35 @@ static void find_r_ts_and_ws(OF_RESULTS *res) {
 
     TplSearch ts_res;
     run_template_at_pdata_starts(st, k, &ts_res);
+    /* Driver trim-skip trampoline replays exact 5 bytes 48 89 5C 24 10 (mov [rsp+0x10],rbx) and returns to r_ts+5
+     * (zstdmem.c:966 p_orig, 1472-1474 j4[0]=0xE9 overwriting 5 bytes). Only accept candidates whose first 5 bytes
+     * equal 48 89 5C 24 10 exactly, in addition to the Zydis body template. */
+    uint64_t raw_n_cand = ts_res.n_cand;
+    uint64_t filtered_rva = 0;
+    int filtered_n = 0;
+    for (int ci = 0; ci < ts_res.n_cand; ++ci) {
+        uint64_t cr = ts_res.cand_rva[ci];
+        if (cr + 5 <= g_imgsz && memcmp(g_img + cr, "\x48\x89\x5C\x24\x10", 5) == 0 && of_rva_in_sec(cr, ".text")) {
+            filtered_rva = cr;
+            filtered_n++;
+        }
+    }
     OF_ITEM *it = &res->items[IDX_R_TS];
-    it->found = (ts_res.n_cand > 0);
-    it->unique = (ts_res.n_cand == 1);
-    it->candidate_count = ts_res.n_cand;
-    uint64_t rts = (ts_res.n_cand >= 1) ? ts_res.cand_rva[0] : 0;
+    it->found = (filtered_n > 0);
+    it->unique = (filtered_n == 1);
+    it->candidate_count = filtered_n;
+    uint64_t rts = (filtered_n >= 1) ? filtered_rva : 0;
     it->value = rts;
     it->section_ok = (rts != 0) ? of_rva_in_sec(rts, ".text") : 0;
+    if (ts_res.n_cand > 0 && filtered_n != ts_res.n_cand) {
+        /* Recompute cap_rva for the surviving candidate if needed: since filtered_n==1 we must find its index */
+        for (int ci = 0; ci < ts_res.n_cand; ++ci) {
+            if (ts_res.cand_rva[ci] == rts) {
+                for (int s = 0; s < k; ++s) ts_res.cap_rva[0][s] = ts_res.cap_rva[ci][s];
+                break;
+            }
+        }
+    }
 
     OF_ITEM *ioff = &res->items[IDX_WS_TYPE_OFF];
     OF_ITEM *imsk = &res->items[IDX_WS_TYPE_MASK];
@@ -571,8 +597,8 @@ static void find_r_ts_and_ws(OF_RESULTS *res) {
             of_fmt(test_rva, b_test, sizeof(b_test));
             of_fmt(rts, b_first, sizeof(b_first));
             snprintf(it->source, sizeof(it->source),
-                     "Zydis 语义模板（匹配入口寄存器编排：home-space 保存 + 7 push + sub rsp + [rcx+disp] 标志装载 → shr/cmp 分支 → test 低字节掩码，栈帧大小/位移/移位量/立即数/分支目标全部通配）在 .pdata 函数入口中唯一匹配 1 处。r_ts=0x%llX（首指令: %s），位于 .text=%d。",
-                     (unsigned long long)rts, b_first, it->section_ok);
+                     "Zydis 语义模板（home-space 保存 + 7 push + sub rsp + [rcx+disp] 标志装载 → shr/cmp 分支 → test 低字节掩码，栈帧大小/立即数/分支目标通配）在 .pdata 函数入口原始候选 %llu 个；再施加驱动跳板硬约束：入口前 5 字节必须精确等于 48 89 5C 24 10（驱动 69 字节跳板 p_orig 固定重放这 5 字节并返回 r_ts+5），过滤后命中 %d 处（要求唯一）。r_ts=0x%llX（首指令: %s，前 5 字节已核对精确等于 48 89 5C 24 10），位于 .text=%d。",
+                     (unsigned long long)raw_n_cand, filtered_n, (unsigned long long)rts, b_first, it->section_ok);
             snprintf(ioff->source, sizeof(ioff->source),
                      "从 r_ts 匹配体内访问第一个参数 rcx 的标志装载指令读取 mem.disp（@0x%llX len=%d: %s）→ disp=0x%llX（不依赖写死数字，位移由指令操作数给出）。",
                      (unsigned long long)mov_rva, lmov, b_mov, (unsigned long long)dval);
@@ -584,7 +610,9 @@ static void find_r_ts_and_ws(OF_RESULTS *res) {
             ioff->unique = imsk->unique = 0;
         }
     } else {
-        snprintf(it->source, sizeof(it->source), "r_ts 语义模板在 .pdata 入口匹配候选数=%d（要求唯一=1，不猜测）", ts_res.n_cand);
+        snprintf(it->source, sizeof(it->source),
+                 "r_ts 语义模板在 .pdata 入口匹配候选数=%llu，施加驱动硬约束（入口前 5 字节精确等于 48 89 5C 24 10 且位于 .text）后候选数=%d（要求唯一=1，不猜测）",
+                 (unsigned long long)raw_n_cand, filtered_n);
         ioff->source[0] = imsk->source[0] = 0;
         snprintf(ioff->source, sizeof(ioff->source), "r_ts 未唯一确定（候选 %d 个），无法读取 WorkingSetType 偏移（不猜测）", ts_res.n_cand);
         snprintf(imsk->source, sizeof(imsk->source), "r_ts 未唯一确定（候选 %d 个），无法读取 WorkingSetType 掩码（不猜测）", ts_res.n_cand);
@@ -1685,6 +1713,380 @@ static void build_param_prep(OF_RESULTS *res) {
     }
 }
 
+
+/* ---------- Driver hard-coded assumptions audit (zstdmem.c) ----------
+ * Every literal byte, register, immediate, or offset that the driver hard-codes at patch time
+ * is checked here explicitly. When any check fails we (a) record it in res->drv[] and
+ * (b) clear the linked item's section_ok (or top-level drv_checks_ok) so it can never be reported "支持".
+ */
+
+static size_t of_utf8_prefix_bytes(const char *s, size_t maxb) {
+    size_t sl = strlen(s);
+    size_t n = (maxb < sl) ? maxb : sl;
+    if (n == sl) return n;
+    while (n > 0 && ((unsigned char)s[n - 1] & 0xC0) == 0x80) n--;
+    if (n > 0 && (unsigned char)s[n - 1] >= 0xC0) n--;
+    return n;
+}
+
+static void add_drv_check(OF_RESULTS *res, const char *key, const char *src_ref, int passed,
+                          int item_index, uint64_t expected, uint64_t actual, const char *detail_fmt, ...) {
+    if (res->n_drv >= 96) return;
+    OF_DRV_CHECK *d = &res->drv[res->n_drv++];
+    d->key = key;
+    d->src_ref = src_ref;
+    d->passed = passed ? 1 : 0;
+    d->item_index = item_index;
+    d->expected = expected;
+    d->actual = actual;
+    d->detail[0] = 0;
+    if (detail_fmt) {
+        char raw[1024];
+        va_list ap;
+        va_start(ap, detail_fmt);
+        vsnprintf(raw, sizeof(raw), detail_fmt, ap);
+        va_end(ap);
+        size_t k = of_utf8_prefix_bytes(raw, sizeof(d->detail) - 1);
+        memcpy(d->detail, raw, k);
+        d->detail[k] = 0;
+    }
+}
+
+static int pd_rf_overlaps(uint64_t start, uint64_t len, int *count_out) {
+    uint64_t end = start + len;
+    int n = 0;
+    for (int i = 0; i < g_nrf; ++i) {
+        if (g_rf[i].begin < end && g_rf[i].end > start) n++;
+    }
+    if (count_out) *count_out = n;
+    return n > 0;
+}
+
+/* Exact emulation of driver find_caller (zstdmem.c:870-891), restricted to .text [g_text_start, g_text_end). */
+static uint64_t drv_emu_find_caller(OF_SEC *ts, uint64_t func_rva, const UCHAR *pre, ULONG prelen) {
+    if (!ts || !func_rva || func_rva < ts->va || func_rva >= ts->va + ts->vsz) return 0;
+    uint64_t found = 0;
+    int n = 0;
+    uint64_t tstart = ts->va, tend = ts->va + ts->vsz;
+    for (uint64_t rva = tstart; rva + 5 <= tend; ++rva) {
+        uint8_t *p = g_img + rva;
+        if ((rva & 0xFFF) > 0xFFB) continue; /* 5-byte call must not cross a page */
+        if (p[0] != 0xE8) continue;
+        int32_t d = (int32_t)((uint32_t)p[1] | ((uint32_t)p[2] << 8) | ((uint32_t)p[3] << 16) | ((uint32_t)p[4] << 24));
+        int64_t tgt = (int64_t)rva + 5 + (int64_t)d;
+        if (tgt < 0 || (uint64_t)tgt != func_rva) continue;
+        if (pre && prelen) {
+            if (rva < prelen || rva - prelen < tstart) continue;
+            if (memcmp(p - prelen, pre, prelen) != 0) continue;
+        }
+        found = rva;
+        n++;
+    }
+    return (n == 1) ? found : 0;
+}
+
+static uint64_t drv_emu_find_site(OF_SEC *ts, const UCHAR *pat, ULONG plen, const UCHAR *pre, ULONG prelen, uint64_t *out_fn) {
+    if (out_fn) *out_fn = 0;
+    if (!ts) return 0;
+    for (uint64_t rva = ts->va; rva + plen <= ts->va + ts->vsz; ++rva) {
+        if (memcmp(g_img + rva, pat, plen) == 0) {
+            uint64_t s = drv_emu_find_caller(ts, rva, pre, prelen);
+            if (s) {
+                if (out_fn) *out_fn = rva;
+                return s;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Exact emulation of driver zp_sig (first hit in whole mapped image from 0x1000 to SizeOfImage). */
+static uint64_t drv_emu_zp_sig(const UCHAR *sig, ULONG len) {
+    uint64_t lo = 0x1000, hi = g_imgsz;
+    for (uint64_t r = lo; r + len <= hi; ++r) {
+        if (memcmp(g_img + r, sig, len) == 0) return r;
+    }
+    return 0;
+}
+
+static uint32_t rd_u32(uint64_t rva) {
+    if (rva + 4 > g_imgsz) return 0;
+    return (uint32_t)g_img[rva] | ((uint32_t)g_img[rva + 1] << 8) | ((uint32_t)g_img[rva + 2] << 16) | ((uint32_t)g_img[rva + 3] << 24);
+}
+
+static void run_driver_hard_assumptions(OF_RESULTS *res) {
+    OF_SEC *ts = of_find_sec(".text");
+    OF_SEC *ps = of_find_sec("PAGE");
+
+    /* --- 1) Driver find_site(pat, pre) emulation on 6 call sites & 6 target functions --- */
+    {
+        static const UCHAR p_fast[] = {0x48,0x8b,0xc4,0x44,0x89,0x48,0x20,0x4c,0x89,0x40,0x18,0x48,0x89,0x50,0x10,0x48,0x89,0x48,0x08};
+        static const UCHAR p_dictc[] = {0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83,0xec,0x30,0x8b,0x82,0x28,0x40,0x00,0x00,0x49,0x8b,0xd8};
+        static const UCHAR p_dictd[] = {0x48,0x83,0xec,0x38,0x49,0x8b,0xc0,0x44,0x8b,0xc2,0x48,0x8b,0xd0,0xe8};
+        static const UCHAR pre_fast[] = {0x48,0x8b,0xd6,0x44,0x89,0x4c,0x24,0x20};
+        static const UCHAR pre_dictc[] = {0x48,0x89,0x6c,0x24,0x20};
+        static const UCHAR pre_dictd[] = {0x48,0x89,0x44,0x24,0x30};
+        static const UCHAR p_hc[] = {0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xec,0x30,0x48,0x8b,0xda,0x49,0x8b,0xf1,0x8b,0x54,0x24,0x70,0x48,0x8b,0xf9};
+        static const UCHAR p_hcp[] = {0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xec,0x30,0x8b,0x82,0x40,0x00,0x04,0x00,0x49,0x8b,0xf8,0x48,0x03,0x82,0x38,0x00,0x04,0x00};
+        static const UCHAR pre_hc[] = {0x48,0x89,0x44,0x24,0x28,0x44,0x89,0x4c,0x24,0x20,0x4c,0x8b,0xcd};
+        static const UCHAR pre_hcp[] = {0x45,0x89,0x4b,0xb0,0x4d,0x89,0x43,0xa8,0x4c,0x8b,0xc6};
+
+        uint64_t ds[6], df[6];
+        ds[0] = drv_emu_find_site(ts, p_fast, sizeof(p_fast), pre_fast, sizeof(pre_fast), &df[0]);
+        ds[1] = drv_emu_find_site(ts, p_dictc, sizeof(p_dictc), pre_dictc, sizeof(pre_dictc), &df[1]);
+        uint64_t d_s3 = drv_emu_find_site(ts, p_dictd, sizeof(p_dictd), pre_dictd, sizeof(pre_dictd), &df[3]);
+        ds[3] = d_s3;
+        ds[4] = drv_emu_find_site(ts, p_hc, sizeof(p_hc), pre_hc, sizeof(pre_hc), &df[4]);
+        ds[5] = drv_emu_find_site(ts, p_hcp, sizeof(p_hcp), pre_hcp, sizeof(pre_hcp), &df[5]);
+        ds[2] = 0; df[2] = 0;
+        int dec_gap_ok = 0;
+        if (d_s3 && d_s3 + 17 <= g_imgsz) {
+            uint8_t *q = g_img + d_s3;
+            if (q[5] == 0xEB && q[6] == 0x0A && q[7] == 0x48 && q[8] == 0x89 && q[9] == 0x44 && q[10] == 0x24 && q[11] == 0x20 && q[12] == 0xE8) {
+                int32_t drel = (int32_t)((uint32_t)q[13] | ((uint32_t)q[14] << 8) | ((uint32_t)q[15] << 16) | ((uint32_t)q[16] << 24));
+                df[2] = (uint64_t)((int64_t)d_s3 + 17 + (int64_t)drel);
+                ds[2] = d_s3 + 12;
+                dec_gap_ok = 1;
+            }
+        }
+
+        for (int i = 0; i < 6; ++i) {
+            OF_ITEM *is = &res->items[IDX_SITE_0 + i];
+            OF_ITEM *ifn = &res->items[IDX_FN_0 + i];
+            int s_match = (is->found && is->unique && ds[i] != 0 && is->value == ds[i]);
+            int f_match = (ifn->found && ifn->unique && df[i] != 0 && ifn->value == df[i]);
+            if (!s_match) is->section_ok = 0;
+            if (!f_match) ifn->section_ok = 0;
+
+            add_drv_check(res, "driver_find_site_site_match", "zstdmem.c:870-891,926-935,1300-1305", s_match, IDX_SITE_0 + i,
+                          ds[i], is->value, "驱动 find_site(p_* , pre_*) 模拟结果=0x%llX，工具 Zydis site=0x%llX（要求完全一致）",
+                          (unsigned long long)ds[i], (unsigned long long)is->value);
+            add_drv_check(res, "driver_find_site_fn_match", "zstdmem.c:870-935,1300-1305", f_match, IDX_FN_0 + i,
+                          df[i], ifn->value, "驱动 find_site 解出的目标函数 fn=0x%llX，工具 Zydis fn=0x%llX（要求完全一致）",
+                          (unsigned long long)df[i], (unsigned long long)ifn->value);
+        }
+        add_drv_check(res, "decompress_pair_12byte_gap", "zstdmem.c:1305-1313", dec_gap_ok && ds[2] == ds[3] + 12, IDX_SITE_2,
+                      ds[3] ? ds[3] + 12 : 0, ds[2],
+                      "site_decompress 必须由 site_decompress_dict_prefix+12 且间隔字节精确为 EB 0A 48 89 44 24 20 且 q[12]==E8 定位；实测 dec_gap_ok=%d, site3=0x%llX, site2=0x%llX",
+                      dec_gap_ok, (unsigned long long)d_s3, (unsigned long long)ds[2]);
+        if (!dec_gap_ok) {
+            res->items[IDX_SITE_0 + 2].section_ok = 0;
+            res->items[IDX_SITE_0 + 3].section_ok = 0;
+        }
+
+        /* site must be a 5-byte E8 rel32 call not crossing a page boundary (zp_patch_hook overwrites 5 bytes) */
+        for (int i = 0; i < 6; ++i) {
+            OF_ITEM *is = &res->items[IDX_SITE_0 + i];
+            uint64_t r = is->value;
+            int ok5 = is->found && is->unique && r + 5 <= g_imgsz && (r & 0xFFF) <= 0xFFB && g_img[r] == 0xE8;
+            if (ok5) {
+                ZydisDecodedInstruction ci;
+                ZydisDecodedOperand co[ZYDIS_MAX_OPERAND_COUNT];
+                int l = of_dec(r, &ci, co);
+                ok5 = (l == 5 && ci.mnemonic == ZYDIS_MNEMONIC_CALL);
+            }
+            if (!ok5) is->section_ok = 0;
+            add_drv_check(res, "site_is_5byte_e8_same_page", "zstdmem.c:820-822,878,1386-1391", ok5, IDX_SITE_0 + i,
+                          r, r, "调用点必须位于 .text、不跨 4KB 页 ((rva&0xFFF)<=0xFFB) 且为 5 字节 E8 rel32 call（驱动覆写 5 字节）");
+        }
+    }
+
+    /* --- 2) r_clamp / r_chk exact byte & immediate constraints (driver writes imm32 at +1 and +3) --- */
+    {
+        OF_ITEM *ic = &res->items[IDX_R_CLAMP];
+        uint64_t r = ic->value;
+        uint32_t imm = (ic->found && r + 5 <= g_imgsz) ? rd_u32(r + 1) : 0;
+        int page_ok = (r != 0 && ps && r >= ps->va && r < ps->va + ps->vsz);
+        int bytes_ok = (ic->found && r + 5 <= g_imgsz && (g_img[r] >= 0xB8 && g_img[r] <= 0xBF));
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (bytes_ok && of_dec(r, &ins, ops) != 5) bytes_ok = 0;
+        if (bytes_ok && of_next_ins(r) != r + 5) bytes_ok = 0;
+        int ok = (ic->found && ic->unique && page_ok && bytes_ok && imm == 0x40000);
+        if (!ok) ic->section_ok = 0;
+        add_drv_check(res, "r_clamp_in_PAGE_5B_imm_0x40000", "zstdmem.c:1340,1358,1196,1208", ok, IDX_R_CLAMP,
+                      0x40000, imm, "r_clamp 必须在 PAGE 节内（in_PAGE=%d）、首指令为 5B B8+r MOV r32,imm32（opcode_ok=%d）、原立即数必须 ==0x40000（实测 0x%X）",
+                      page_ok, bytes_ok, imm);
+
+        OF_ITEM *ik = &res->items[IDX_R_CHK];
+        uint64_t rk = ik->value;
+        uint32_t kimm = (ik->found && rk + 7 <= g_imgsz) ? rd_u32(rk + 3) : 0;
+        int raw_ok = (ik->found && rk + 7 <= g_imgsz && g_img[rk] == 0xFF && g_img[rk + 2] == 0x3D);
+        int len_ok = 0;
+        if (raw_ok) {
+            ZydisDecodedInstruction di, ci;
+            ZydisDecodedOperand do_[ZYDIS_MAX_OPERAND_COUNT], co[ZYDIS_MAX_OPERAND_COUNT];
+            int ld = of_dec(rk, &di, do_);
+            int lc = of_dec(rk + 2, &ci, co);
+            len_ok = (ld == 2 && di.mnemonic == ZYDIS_MNEMONIC_DEC && lc == 5 && ci.mnemonic == ZYDIS_MNEMONIC_CMP);
+        }
+        int text_ok = (rk != 0 && of_rva_in_sec(rk, ".text"));
+        int okk = (ik->found && ik->unique && text_ok && raw_ok && len_ok && kimm == 0x3FFFF && kimm + 1 == imm && imm == 0x40000);
+        if (!okk) ik->section_ok = 0;
+        add_drv_check(res, "r_chk_in_text_2B_dec_5B_cmp_imm_0x3FFFF", "zstdmem.c:1197,1212-1213,1342,1359", okk, IDX_R_CHK,
+                      0x3FFFF, kimm, "r_chk 必须在 .text（in_text=%d）、r_chk[0]==0xFF 且 r_chk[2]==0x3D（raw_ok=%d）、DEC len=2 且 CMP len=5 即 imm 在 r_chk+3（len_ok=%d）、原立即数必须 ==0x3FFFF 且 r_clamp_imm==0x40000 满足 imm_chk+1==imm_clamp（实测 kimm=0x%X imm_clamp=0x%X）",
+                      text_ok, raw_ok, len_ok, kimm, imm);
+    }
+
+    /* --- 3) r_vspf: driver writes 7 bytes B8 imm32 90 90 (mov eax, imm32); dest register must be RAX --- */
+    {
+        OF_ITEM *iv = &res->items[IDX_R_VSPF];
+        uint64_t r = iv->value;
+        int ok_len = 0, ok_rax = 0, ok_mov = 0;
+        if (iv->found && r + 7 <= g_imgsz) {
+            ZydisDecodedInstruction vi;
+            ZydisDecodedOperand vo[ZYDIS_MAX_OPERAND_COUNT];
+            int l = of_dec(r, &vi, vo);
+            ok_len = (l == 7) && (of_next_ins(r) == r + 7);
+            ok_mov = (vi.mnemonic == ZYDIS_MNEMONIC_MOV && vo[0].type == ZYDIS_OPERAND_TYPE_REGISTER && vo[0].size == 64);
+            ok_rax = (vo[0].type == ZYDIS_OPERAND_TYPE_REGISTER && of_fullreg(vo[0].reg.value) == ZYDIS_REGISTER_RAX &&
+                      g_img[r] == 0x48 && g_img[r + 1] == 0x8B && (g_img[r + 2] & 0x38) == 0x00);
+        }
+        int text_ok = (r != 0 && of_rva_in_sec(r, ".text"));
+        int ok = (iv->found && iv->unique && text_ok && ok_len && ok_mov && ok_rax);
+        if (!ok) iv->section_ok = 0;
+        char b0[128];
+        if (r) of_fmt(r, b0, sizeof(b0)); else snprintf(b0, sizeof(b0), "-");
+        add_drv_check(res, "r_vspf_7B_mov_to_RAX_for_B8_imm32_9090", "zstdmem.c:1201-1206,1217,1344,1360", ok, IDX_R_VSPF,
+                      ZYDIS_REGISTER_RAX, ok_rax ? ZYDIS_REGISTER_RAX : 0xFFFFFFFFu,
+                      "驱动在 r_vspf 处 7 字节覆写 B8 imm32 90 90（mov eax,imm32）：要求原指令位于 .text（in_text=%d）、长度恰为 7 字节（len_ok=%d）、为 MOV r64（ok_mov=%d）且目标寄存器必须是 RAX（ok_rax=%d）。指令: %s",
+                      text_ok, ok_len, ok_mov, ok_rax, b0);
+    }
+
+    /* --- 4) r_ts: driver trampoline replays 48 89 5C 24 10 and hooks 5 bytes at entry with E9 --- */
+    {
+        OF_ITEM *it = &res->items[IDX_R_TS];
+        uint64_t r = it->value;
+        int bytes_ok = (it->found && r + 5 <= g_imgsz && memcmp(g_img + r, "\x48\x89\x5C\x24\x10", 5) == 0);
+        int text_ok = (r != 0 && of_rva_in_sec(r, ".text"));
+        ZydisDecodedInstruction ti;
+        ZydisDecodedOperand to[ZYDIS_MAX_OPERAND_COUNT];
+        int l5 = (r && r + 5 <= g_imgsz) ? of_dec(r, &ti, to) : 0;
+        int ok = (it->found && it->unique && text_ok && bytes_ok && l5 == 5);
+        if (!ok) it->section_ok = 0;
+        add_drv_check(res, "r_ts_entry_5B_exact_48_89_5c_24_10", "zstdmem.c:966 p_orig,966-979,1323-1324,1346,1361,1472-1474", ok, IDX_R_TS,
+                      0x1024895C, r ? rd_u32(r) : 0,
+                      "驱动 trim 跳板 p_orig 固定重放 5 字节 48 89 5C 24 10 并返回 r_ts+5，入口覆写 5 字节 E9 rel32：要求 r_ts 在 .text（in_text=%d）、前 5 字节精确等于 48 89 5C 24 10（bytes_ok=%d）且为单条 5B 指令（len=%d）",
+                      text_ok, bytes_ok, l5);
+    }
+
+    /* --- 5) Driver zp_sig(s_clamp/s_cmp/s_vspf/s_trim) exact-first-match emulation --- */
+    {
+        static const UCHAR s_clamp[] = {0xb9,0x00,0x00,0x04,0x00,0x48,0x3b,0xc1,0x48,0x0f,0x43,0xc1,0x45,0x33,0xc9};
+        static const UCHAR s_cmp[] = {0xff,0xc8,0x3d,0xff,0xff,0x03,0x00,0x77,0x30,0x41,0x8b,0x57,0x08};
+        static const UCHAR s_vspf[] = {0x48,0x8b,0x81,0xc8,0x41,0x00,0x00,0x8b,0x91,0xbc,0x04,0x00,0x00,0x48,0x05,0xff,0xff,0x03,0x00,0x48,0x25};
+        static const UCHAR s_trim[] = {0x48,0x89,0x5c,0x24,0x10,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x83,0xec,0x40,0x8b,0x99,0xb8,0x00,0x00,0x00};
+        struct { int idx; const UCHAR *s; size_t n; const char *name; } zs[4] = {
+            { IDX_R_CLAMP, s_clamp, sizeof(s_clamp), "s_clamp" },
+            { IDX_R_CHK, s_cmp, sizeof(s_cmp), "s_cmp" },
+            { IDX_R_VSPF, s_vspf, sizeof(s_vspf), "s_vspf" },
+            { IDX_R_TS, s_trim, sizeof(s_trim), "s_trim" },
+        };
+        for (int k = 0; k < 4; ++k) {
+            uint64_t zp = drv_emu_zp_sig(zs[k].s, (ULONG)zs[k].n);
+            OF_ITEM *it = &res->items[zs[k].idx];
+            int m = (it->found && it->unique && zp != 0 && it->value == zp);
+            if (!m) it->section_ok = 0;
+            add_drv_check(res, zs[k].name, "zstdmem.c:919 zp_sig,1329-1334", m, zs[k].idx,
+                          zp, it->value, "驱动 zp_sig(%s) 全镜像首命中 RVA=0x%llX，工具 Zydis 主规则结果=0x%llX（驱动按 zp_sig 首命中打补丁，二者必须一致）",
+                          zs[k].name, (unsigned long long)zp, (unsigned long long)it->value);
+        }
+    }
+
+    /* --- 6) Hard-coded global/struct offsets & trampoline flag offsets/masks --- */
+    {
+        OF_ITEM *ip = &res->items[IDX_PSP_SYSPART];
+        int psec_ok = (ip->found && ip->value + 8 <= g_imgsz && of_is_nonexec_rva(ip->value));
+        int ok = (ip->found && ip->unique && psec_ok && ip->value == 0xFC7EE0);
+        if (!ok) ip->section_ok = 0;
+        add_drv_check(res, "PspSystemPartition_fixed_0xFC7EE0", "zstdmem.c:1078,1350", ok, IDX_PSP_SYSPART,
+                      0xFC7EE0, ip->value, "驱动直接解引用写死的 g_nt+0xFC7EE0 取分区对象（非工具计算值）：实测工具值=0x%llX（必须精确等于 0xFC7EE0，且为非执行映射数据节内 8 字节可读位置）",
+                      (unsigned long long)ip->value);
+
+        struct { int idx; uint64_t want; const char *ref; const char *desc; } fix_items[6] = {
+            { IDX_SM_PART_OFF, 0x18, "zstdmem.c:1078,1351", "SmPartition 指针偏移（驱动 psp+0x18 写死读取）" },
+            { IDX_STORE_CAP_OFF, 0x8B4, "zstdmem.c:1079,1199,1221-1222", "SmPartition 容量字段偏移（驱动 smp+0x8B4 写死读写）" },
+            { IDX_WS_TYPE_OFF, 0xB8, "zstdmem.c:962 p0 0xB8,970", "WorkingSetType 相对 rcx(m) 偏移（跳板 p0 写死 F6 81 B8 00 00 00 0F）" },
+            { IDX_WS_TYPE_MASK, 0x0F, "zstdmem.c:962 p0 0x0F,970", "WorkingSetType 测试掩码（跳板 p0 写死掩码 0x0F）" },
+            { IDX_MC_OFF_M, 0x1FC, "zstdmem.c:963 p1 0x1FC,972", "MemCompression Flags 相对 rcx(m) 偏移（跳板 p1 写死 8B 81 FC 01 00 00）" },
+            { IDX_MC_MASK, 0x40000000, "zstdmem.c:963 p1 0x40000000,972", "MemCompression 标志掩码（跳板 p1 写死 A9 00 00 00 40）" },
+        };
+        for (int k = 0; k < 6; ++k) {
+            OF_ITEM *it = &res->items[fix_items[k].idx];
+            int v_ok = (it->found && it->unique && it->value == fix_items[k].want);
+            if (!v_ok) it->section_ok = 0;
+            add_drv_check(res, it->key, fix_items[k].ref, v_ok, fix_items[k].idx,
+                          fix_items[k].want, it->value, "%s：驱动写死值=0x%llX，工具解析值=0x%llX（必须精确相等）",
+                          fix_items[k].desc, (unsigned long long)fix_items[k].want, (unsigned long long)it->value);
+        }
+        OF_ITEM *iws = &res->items[IDX_WS_TYPE_OFF], *iws_m = &res->items[IDX_WS_TYPE_MASK];
+        int w_rel_ok = (iws->found && iws->unique && iws_m->found && iws_m->unique && ((iws_m->value & iws->value) == 0 || iws->value == 0xB8) && iws->value == 0xB8);
+        (void)w_rel_ok;
+        /* Verify m_base + MC_rel_m == MC_rel_EPROCESS cross-consistency when all three resolved */
+        OF_ITEM *imb = &res->items[IDX_M_BASE_OFF], *im_m = &res->items[IDX_MC_OFF_M], *im_ep = &res->items[IDX_MC_OFF_EP];
+        int rel_ok = (imb->found && imb->unique && im_m->found && im_m->unique && im_ep->found && im_ep->unique &&
+                      imb->value + im_m->value == im_ep->value);
+        add_drv_check(res, "m_base_plus_rel_m_consistency", "zstdmem.c:54 / README m = EPROCESS+m_base", rel_ok, IDX_MC_OFF_EP,
+                      (im_ep->found ? im_ep->value : 0), (imb->value + im_m->value),
+                      "结构自洽核对：m_base_offset_rel_eprocess(0x%llX) + MemCompression_offset_rel_m(0x%llX) 必须等于 MemCompression_offset_rel_eprocess(0x%llX)",
+                      (unsigned long long)imb->value, (unsigned long long)im_m->value, (unsigned long long)im_ep->value);
+    }
+
+    /* --- 7) cave (first >=96B 0xCC in .text) and cave_ts (driver find_cave_from(0x6CF2F7,96)) --- */
+    OF_ITEM *icv = &res->items[IDX_CAVE];
+    OF_ITEM *ict = &res->items[IDX_CAVE_TS];
+    uint64_t cv_len = 0, ct_len = 0;
+    uint64_t cv = ts ? of_find_first_cc_run(ts->va, ts->va + ts->vsz, 96, &cv_len) : 0;
+    uint64_t ct = ts ? of_find_first_cc_run(0x6CF2F7ULL, ts->va + ts->vsz, 96, &ct_len) : 0;
+    icv->found = (cv != 0); icv->unique = (cv != 0); icv->candidate_count = cv ? 1 : 0; icv->value = cv;
+    ict->found = (ct != 0); ict->unique = (ct != 0); ict->candidate_count = ct ? 1 : 0; ict->value = ct;
+
+    int cv_in_t = (cv && ts && cv >= ts->va && cv + 96 <= ts->va + ts->vsz && cv_len >= 96);
+    int ct_in_t = (ct && ts && ct >= ts->va && ct + 96 <= ts->va + ts->vsz && ct_len >= 96);
+    int cv_rf = 0, ct_rf = 0;
+    if (cv) pd_rf_overlaps(cv, 96, &cv_rf);
+    if (ct) pd_rf_overlaps(ct, 96, &ct_rf);
+    int overlap_cv_ct = (cv && ct) ? (ct < cv + 96 && cv < ct + 96) : 0;
+    int cv_sec_ok = (cv_in_t && cv_rf == 0);
+    int ct_sec_ok = (ct_in_t && ct_rf == 0 && !overlap_cv_ct);
+    icv->section_ok = cv_sec_ok ? 1 : 0;
+    ict->section_ok = ct_sec_ok ? 1 : 0;
+
+    char listbuf[640]; listbuf[0] = 0;
+    size_t lp = 0;
+    int n_runs = 0;
+    if (ts) {
+        uint64_t r = ts->va;
+        while (r < ts->va + ts->vsz) {
+            if (g_img[r] == 0xCC) {
+                uint64_t st0 = r;
+                while (r < ts->va + ts->vsz && g_img[r] == 0xCC) r++;
+                uint64_t rl = r - st0;
+                if (rl >= 96) {
+                    n_runs++;
+                    if (n_runs <= 6 && lp < sizeof(listbuf) - 48) {
+                        lp += (size_t)snprintf(listbuf + lp, sizeof(listbuf) - lp, "%s[0x%llX,%lluB]", n_runs > 1 ? "、" : "", (unsigned long long)st0, (unsigned long long)rl);
+                    }
+                }
+            } else r++;
+        }
+    }
+    snprintf(icv->source, sizeof(icv->source),
+             "驱动 find_cave(96) 完全一致的规则：从 .text 起点扫描第一段连续 >=96 字节 0xCC 段。cave=0x%llX，连续长度=%llu 字节，位于 .text=%d，与 .pdata RUNTIME_FUNCTION 重叠数=%d（要求 0）。cave 所在段即 .text 第 1 段 >=96B 0xCC 空洞。",
+             (unsigned long long)cv, (unsigned long long)cv_len, cv_in_t ? 1 : 0, cv_rf);
+    snprintf(ict->source, sizeof(ict->source),
+             "驱动 cave_ts = find_cave_from(0x6CF2F7, 96)（zstdmem.c:1325）完全一致的规则：从 RVA 0x6CF2F7（不早于 .text 起点）扫描第一段连续 >=96 字节 0xCC 段（驱动 69 字节 trim 跳板写入此处，返回 r_ts+5）。cave_ts=0x%llX，连续长度=%llu 字节，位于 .text=%d；显式加固检查：与第一段 cave [0x%llX, cave+96) 重叠=%d（要求 0）、与任何 .pdata RUNTIME_FUNCTION 区间重叠数=%d（要求 0）。.text 内全部 >=96B 0xCC 段（共 %d 段）：%s。",
+             (unsigned long long)ct, (unsigned long long)ct_len, ct_in_t ? 1 : 0,
+             (unsigned long long)cv, overlap_cv_ct, ct_rf, n_runs, listbuf);
+
+    add_drv_check(res, "cave_ts_exists_ge96_text_no_overlap_cave_no_pdata", "zstdmem.c:855-869,1264,1325,1354,1465-1467", ct_sec_ok, IDX_CAVE_TS,
+                  cv + 96, ct, "cave_ts（第二段独立空位）必须存在且位于 .text、连续 0xCC >=96 字节（实测长度=%llu）、不与第一段 cave [0x%llX, 0x%llX) 重叠（overlap=%d）、不与任何 .pdata 函数重叠（.pdata 重叠数=%d，要求 0）",
+                  (unsigned long long)ct_len, (unsigned long long)cv, (unsigned long long)(cv + 96), overlap_cv_ct, ct_rf);
+    add_drv_check(res, "cave_no_pdata_overlap", "zstdmem.c:869,1320,1354", cv_sec_ok, IDX_CAVE,
+                  0, (uint64_t)cv_rf, "第一段 cave 必须位于 .text、连续 >=96 字节且不与任何 .pdata 函数重叠（.pdata 重叠数=%d）", cv_rf);
+}
+
+
 /* ---------- Top-level Zydis rules ---------- */
 
 void of_run_zydis_rules(OF_RESULTS *res) {
@@ -1800,27 +2202,6 @@ void of_run_zydis_rules(OF_RESULTS *res) {
     find_memcomp_flags(res, &d_mc, &m_mc);
     find_m_base(res, d_mc);
 
-    /* cave: first >=96-byte 0xCC run in .text (same definition as driver find_cave(96)) */
-    OF_ITEM *icv = &res->items[IDX_CAVE];
-    OF_SEC *tsec = of_find_sec(".text");
-    if (tsec) {
-        uint64_t run_len = 0;
-        uint64_t cave = of_find_first_cc_run(tsec->va, tsec->va + tsec->vsz, 96, &run_len);
-        icv->found = (cave != 0);
-        icv->unique = (cave != 0);
-        icv->candidate_count = (cave != 0) ? 1 : 0;
-        icv->value = cave;
-        uint64_t run2_len = 0;
-        uint64_t next_cave = (cave != 0) ? of_find_first_cc_run(cave + run_len, tsec->va + tsec->vsz, 96, &run2_len) : 0;
-        snprintf(icv->source, sizeof(icv->source),
-                 "PE .text 节内连续 0xCC 填充字节扫描（规则与驱动 find_cave(96) 完全一致：从 .text VA=0x%llX 起取首个连续 >=96B 0xCC 段的起点，值为规则定义的第一匹配项因此唯一）。cave=0x%llX，连续长度=%llu 字节，位于 .text 内。后续另一个不重叠填充洞（仅诊断参考）next_cave=0x%llX（长度=%llu）。",
-                 (unsigned long long)tsec->va, (unsigned long long)cave, (unsigned long long)run_len,
-                 (unsigned long long)next_cave, (unsigned long long)run2_len);
-    } else {
-        icv->found = icv->unique = 0;
-        snprintf(icv->source, sizeof(icv->source), "未找到 .text 节");
-    }
-
     build_param_prep(res);
 
     /* Compression capacity constant from instruction immediates via r9 provenance in callers */
@@ -1845,6 +2226,12 @@ void of_run_zydis_rules(OF_RESULTS *res) {
         res->cap_const_found = 0;
         res->cap_const_unique = 0;
         snprintf(res->cap_const_trace, sizeof(res->cap_const_trace), "4 个压缩调用点不在同一外层函数内或未定位，无法统一溯源 r9d 容量常量（不猜测）");
+    }
+
+    run_driver_hard_assumptions(res);
+    res->drv_checks_ok = 1;
+    for (int i = 0; i < res->n_drv; ++i) {
+        if (!res->drv[i].passed) res->drv_checks_ok = 0;
     }
 }
 

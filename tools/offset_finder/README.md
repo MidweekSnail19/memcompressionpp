@@ -1,189 +1,280 @@
 # offset_finder — 离线内核位置与偏移查找工具（纯用户态）
 
-`offset_finder` 是一个纯用户态离线分析工具：输入一个 `ntoskrnl.exe` 文件路径和一个本地 PDB 目录，找出内存压缩 store 驱动定位所需的全部函数调用点、补丁位置与结构体字段偏移/位掩码，给出 Zydis 指令主来源与微软 PDB 独立来源的双边结果，并对任何缺失、不唯一或两边不一致的项给出整体判定 **`不支持`**（绝不猜测取值）。
+`offset_finder` 是一个只在 Windows 用户态离线分析 `ntoskrnl.exe` 命令行小工具，用于核对
+MemCompression++（`zstdmem`）内核驱动打补丁/挂钩所需要的位置、结构偏移、立即数与代码填充洞。
+
+> **重要边界声明（必读）**
+> - **“工具判支持”不等于“驱动已支持”。** 驱动在 `DriverEntry` 首先按 CodeView RSDS
+>   `GUID + Age`（`g_rsds_want`）核验内核版本，写死只认 `10.0.26100.10248`
+>   （`21A72870-B43D-E2BD-731D-CBDAA3A5643F`，Age `1`）；任何其它内核即使 `offset_finder`
+>   判“支持”，**驱动也会返回 `status=KERNEL_BUILD_MISMATCH` 并拒绝做任何修改**。
+> - **任何内核适配都必须先在专用测试 VM 中验证**（测试签名、关闭 Secure Boot 与 PatchGuard，
+>   确认快照可用后再加载）。本工具的“支持”只表示在当前规则下，所检查的指令形态、参数准备、
+>   基线指纹、驱动写死常量约束与本地 PDB 复核之间没有发现不一致，不构成在真机加载的保证。
 
 ## 1. 安全边界与离线保证
 
-- **只在用户态离线分析静态文件**：
-  - 不加载驱动、不创建设备句柄、不读写内核内存、不调用 `LoadLibrary` 加载 `ntoskrnl.exe`、绝不执行任何内核代码字节，也完全不访问或操作任何虚拟机。
-  - PE 映像由 `of_load_pe` 按节映射到进程私有的 `VirtualAlloc`/`calloc` 数据缓冲区 `g_img`（索引为 RVA），只作为字节数据被 Zydis 解码。
-  - 传给 DbgHelp 的模块内存同样是一份私有数据拷贝，PDB 文件只从命令行给定的本地目录读取。
-- **运行时不联网**：
-  - 工具不会向微软符号服务器发起任何下载。若要把某版本 `ntkrnlmp.pdb` 准备到本地，需要用户事先通过微软符号服务器按该 `ntoskrnl.exe` 的 CodeView RSDS GUID + Age 自行下载，并把下载到的 `ntkrnlmp.pdb` 放在 `--pdb-dir` 指定的本地目录下。
-  - DbgHelp 初始化 `SymInitializeW(hp, wdir, FALSE)` 只把 `--pdb-dir` 作为搜索目录（不含 `srv*` 符号服务器语法）；程序还会**主动拒绝**包含 `srv*`（不区分大小写）的 `--pdb-dir` 参数，从机制上杜绝联网回退。
-  - 进程启动第一件事即调用 `SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)`，保持较低 CPU 调度优先级。
+- **只在用户态读取普通文件**：不加载任何驱动、不调用内核调试接口、不执行 `ntoskrnl.exe` 的任何代码
+  （只按 PE 节映射到内存作为只读字节缓冲区），不访问 VM 或来宾系统，不修改输入文件。
+- **PDB 严格离线**：DbgHelp 仅以 `SymInitializeW(..., fInvadeProcess=FALSE)` 加载本地 `--pdb-dir`
+  目录中的 PDB。`--pdb-dir` 参数中只要出现 `srv*`（符号服务器路径前缀）即被**拒绝**，工具自身
+  不会发起任何网络请求。微软符号缓存/下载若需要，请用户在工具之外自行提前准备好对应版本的
+  `ntkrnlmp.pdb`。
+- **进程低优先级**：工具启动第一行调用 `SetPriorityClass(..., BELOW_NORMAL_PRIORITY_CLASS)`。
+- **隐私与仓库整洁**：源码、构建脚本、文档中不含个人用户名或本机路径；Zydis 路径、构建目录一律通过
+  环境变量传入。工具不提交 `ntoskrnl.exe`、PDB 或任何微软文件（测试脚本中的 PE 变异样本只写入系统
+  临时目录并在测试结束时自动删除）。
 
 ## 2. 编译方法
 
-依赖：支持 C11 的 MinGW-w64 `gcc`（Windows x86-64）、Windows SDK / mingw `dbghelp` 库（`-ldbghelp`），以及本地已有的 **Zydis v4** 源码目录（工具静态编译所需 Zydis/Zycore `.c` 文件，不依赖动态库）。
-
-路径一律通过环境变量或 make 变量指定，仓库内不包含任何个人路径：
+依赖：Zydis v4 源码树（含 `dependencies/zycore`）和 MinGW-w64 `gcc`（使用系统 `dbghelp.dll`/`-ldbghelp`）。
+不需要联网拉取子模块。
 
 ```bash
+export ZYDIS_DIR=/path/to/Zydis
+export BUILD_DIR=/path/to/build/out
+export CC=gcc                  # 可选，默认 gcc
+
 # 方式一：build.sh
-export ZYDIS_DIR="<你的 Zydis v4 源码目录>"
-export BUILD_DIR="<仓库外构建输出目录>"   # 可选，默认 ./build
-./tools/offset_finder/build.sh            # 产物写到 $BUILD_DIR/offset_finder.exe
+./build.sh
+# 产物：$BUILD_DIR/offset_finder.exe
 
 # 方式二：make
-make -C tools/offset_finder ZYDIS_DIR="<你的 Zydis v4 源码目录>" BUILD_DIR="<输出目录>"
+make -f Makefile ZYDIS_DIR="$ZYDIS_DIR" BUILD_DIR="$BUILD_DIR"
 ```
 
-编译选项固定为 `-O2 -Wall -Wextra -Werror -DZYCORE_STATIC_BUILD -DZYDIS_STATIC_BUILD`，链接 `-ldbghelp`。构建产物（`.exe`）不应放进 Git 仓库跟踪范围。
+编译参数固定包含 `-O2 -Wall -Wextra -Werror -DZYCORE_STATIC_BUILD -DZYDIS_STATIC_BUILD`，
+要求零警告通过。
 
-## 3. 命令行参数与退出码
+## 3. 命令行参数、三种运行模式与退出码
+
+```
+offset_finder.exe --pe <ntoskrnl.exe> --pdb-dir <本地PDB目录> --json-out <结果.json>
+                  [--label <版本标签>] [--profile-out <导出.profile>] [--baseline-profile <基线.profile>]
+```
+
+| 模式 `evaluation_mode` | 命令行组合 | `verdict` | `supported` | 说明 |
+|---|---|---|---|---|
+| `baseline_generation` | 传了 `--profile-out`，**不传** `--baseline-profile` | **`仅生成基线，未判定`** | **`false`** | 仅把当前映像推导出的参数准备指纹与容量常量导出为 `OF_PROFILE_V2` 基线文件，**本趟不做“支持”判定** |
+| `evaluation` | **传了** `--baseline-profile` | **`支持`** 或 **`不支持`** | `true` 或 `false` | 对 `--baseline-profile` 做严格格式与完整性校验并逐槽比对；基线缺失、读取失败、内容不完整/损坏、或任何必检项不通过，一律判 **`不支持`** |
+| `evaluation` | 既不传 `--baseline-profile` 也不传 `--profile-out` | **`不支持`** | **`false`** | 没有基线可比对，一律判 **`不支持`**（`baseline_profile.error` 写明“未提供 --baseline-profile 参数”） |
+
+退出码约定：
+- **`0`**：分析正常完成并成功写出 JSON（`verdict` 可以是 `支持`、`仅生成基线，未判定` 或 `不支持`）。
+  脚本调用方**必须读取 JSON 的 `supported` / `verdict` 字段**，不能只看退出码。
+- **`2`**：命令行参数错误、输入 PE 无效或无法加载、写 profile 或写 JSON 文件失败。
+- 典型基线自举两趟流程：
+  ```bash
+  # 趟 1：生成基线（输出 verdict 必为“仅生成基线，未判定”）
+  offset_finder.exe --pe /cache/10248/ntoskrnl.exe --pdb-dir /cache/10248 \
+    --profile-out /tmp/baseline.profile --json-out /tmp/pass1.json --label 10.0.26100.10248
+
+  # 趟 2：携带基线 profile 正式判定
+  offset_finder.exe --pe /cache/10248/ntoskrnl.exe --pdb-dir /cache/10248 \
+    --baseline-profile /tmp/baseline.profile --json-out /tmp/baseline.json --label 10.0.26100.10248
+
+  # 其它版本必须使用同一个基线 profile 做比对
+  offset_finder.exe --pe /cache/10068/ntoskrnl.exe --pdb-dir /cache/10068 \
+    --baseline-profile /tmp/baseline.profile --json-out /tmp/other.json --label 10.0.26100.10068
+  ```
+
+## 4. 基线 profile 格式与严格完整性校验（`OF_PROFILE_V2`）
+
+profile 为 UTF-8 制表符分隔纯文本，严格结构如下：
+1. 首行：`OF_PROFILE_V2`（`V1` 或未知版本号一律拒绝）；
+2. 第 2 行：`cap\t<大写HEX>\t1\t1`（容量常量值与 found/unique 标志，恰好 1 行）；
+3. 6 个调用点各 9 行（共 54 行）：1 行 `s\t<i>\tdstcap\t<0或1>\t<槽位或-1>` 加 8 行
+   `s\t<i>\tslot\t<s>\t<槽位canonical指纹>`（每个 `i=0..5`、`s=0..7` 必须恰好出现一次，不得缺失或重复）；
+4. 最后一行（尾标记）：`end\tOF_PROFILE_V2\t55`（55 为 1+54 行负载行数）。
+
+`validate_profile_completeness` 校验全部满足才认为 `baseline_profile.valid = true`：
+- 非空行总数恰好 **57**（1 头 + 55 负载 + 1 尾）；
+- 尾标记精确为 `end\tOF_PROFILE_V2\t55` 且其后无其它非空白内容；
+- 压缩调用点（`i = 0, 1, 4, 5`）的 `dstcap` 必须为 `flag=1` 且槽位在 `4..7`；解压调用点（`i = 2, 3`）
+  必须为 `flag=0, slot=-1`；
+- 每个 `slot` 的 canonical 字符串非空、含 `;entry=` 与 `;callstop=`、且不含 `NO_SITE`/`NO_CFG`/`NO_FUNC`；
+- 不含多余/未知行、重复行、超长行或内嵌 NUL 字节；不允许把 `cap` 写成 `found=0` 或 `unique=0` 导出空基线。
+
+以下损坏在负面测试中均已实测判 `不支持`：篡改任一槽位文本（即使 profile 本身结构合法，`valid=true`
+也会因槽位比对不一致判 `不支持`）、改 `cap` 值（如 `F90` 改为 `1000`）、截断最后两行、删掉某一行同时
+保留原尾标记、把文件头改成 `OF_PROFILE_V1`、写入含 NUL 的二进制垃圾。
+
+## 5. 输出 JSON 字段与整体判定规则
+
+顶层关键字段：
+- `verdict` / `supported` / `evaluation_mode` / `baseline_profile`（`provided`、`valid`、`error`）；
+- `driver_rsds_whitelist_match`（布尔值）：当前 PE 的 RSDS 20 字节（GUID + Age）是否等于驱动写死的
+  `g_rsds_want`（`.10248` 为 `true`；`.10068`、`.1742` 均为 `false`）。它如实提示驱动是否会在
+  RSDS 门禁处拒绝加载，不参与工具偏移查找层面的 `overall_supported` 计算；
+- `items[]`：共 **29** 项（原 28 项 + 新增 `IDX_CAVE_TS`），其中非辅助**必检项 27 项**（原 26 项 + 新增 `cave_ts`），
+  附加参考项（`auxiliary=true`）2 项（`aux_SmpGetProcessPartition_fn`、`aux_PartitionObject_off`，只报告不进整体门槛）。
+  每项含 `value`、`found`、`unique`、`section_ok`、`pdb_value`、`pdb_found`、`pdb_unique`、
+  `consistent`、`status`、`ok`、`source`、`pdb_source`；
+- `compress_capacity`：容量常量推导值（基线 `0xF90`）、`found/unique` 与完整溯源链文本；
+- `param_prep_checks[6]`：每个调用点 8 个参数槽的到达定义指纹、与基线比对结果 `param_prep_consistent`
+  以及不匹配原因 `param_diff`；
+- `driver_hard_checks[]` 与 `driver_hard_checks_ok`：第 6 节逐项列出的全部驱动硬约束核对记录
+  （`passed`、`expected`、`actual`、`detail`、`src_ref`）。
+
+`items[i].status` 取值：
+- `一致`：Zydis 唯一命中 + PDB 独立来源唯一命中且数值相等（`cave` / `cave_ts` 的 PDB 侧为符号表与
+  `.pdata` 边界佐证，见 `pdb_source` 的如实说明）；
+- `仅单一来源`：仅 2 个私有结构偏移 `SmPartition_offset`（`0x18`）与 `SmPartition_store_size_off`（`0x8B4`）。
+  微软公开 PDB 不含对应私有分区类型成员（已检查 10 个候选私有类型名均不存在），因此 `single_source_only=true`，
+  要求 Zydis 主规则唯一且满足驱动写死值硬核对；
+- `找不到` / `不唯一` / `驱动硬约束或节驻留不符` / `PDB侧未找到` / `PDB侧不唯一` / `不一致`：该项 `ok=false`。
+
+**判 `支持` 必须同时满足**：
+1. `evaluation` 模式且 `baseline_profile.valid == true`；
+2. PDB 成功加载且通过严格 RSDS 身份核验（`SymType == SymPdb`、`PdbSig70` GUID 与 `PdbAge` 与 PE
+   CodeView `RSDS` 完全一致、`PdbUnmatched == 0`）；
+3. 全部 **27 个非辅助必检项** `ok == true`（含 `cave_ts`；`site` 项还要求 `param_prep_consistent == true`）；
+4. 压缩容量常量（驱动注释中的 `0xF90`）由双角色交集唯一推导出来，且与基线 profile 的 `cap` 精确相等；
+5. `driver_hard_checks_ok == true`（全部驱动硬约束核对通过）。
+
+任何一项找不到、不唯一、两边不一致、违反驱动写死字节/寄存器/立即数/偏移约束、或缺少有效基线 profile，
+工具都判 **`不支持`**，不猜测、不放宽。
+
+## 6. 驱动写死依赖 vs 工具核对对照表（`src/zstdmem.c`）
+
+下表逐项列出驱动在 `src/zstdmem.c` 中写死的字节序列、寄存器、立即数或偏移，以及本工具如何核对它们
+（对应代码在 `of_rules.c` 的 `run_driver_hard_assumptions()` 和三个共享形状匹配函数中）：
+
+| 项目 | 驱动源码位置 | 驱动写死 / 硬编码内容 | 之前工具的放宽点 | 现在工具的强制核对 |
+|---|---|---|---|---|
+| RSDS 白名单 | `91-95`, `744-767` (`g_rsds_want`) | 20 字节 GUID+Age 固定为 `.10248`（`70 28 A7 21 ... 01 00 00 00`）；不匹配直接 `KERNEL_BUILD_MISMATCH` 返回失败 | 只比对 PE 与 PDB 的 RSDS 互相同，没报告与驱动 `g_rsds_want` 的关系 | JSON 顶层输出 `driver_rsds_whitelist_match` 并在 README/汇报中明确提示；该项是驱动加载门槛而非偏移查找门槛 |
+| `site[0..5]` 调用点字节 | `820-822`, `1386-1391` (`zp_patch_hook`) | 覆写 `site` 处 **5 字节**为 `E8 rel32`（`E9` 仅用于 `r_ts`）；写入前校验原字节 `site[0]==0xE8` 且 `site+5+old == expect_rva` | 已核对 Zydis `site` 调用 `fn`，未单独核对不跨页 | 必须位于 `.text`、5 字节长 `E8 rel32`、不跨 4KB 页（`(rva&0xFFF) <= 0xFFB`） |
+| `site` / `fn` 定位唯一性 | `870-891` (`find_caller`), `926-935` (`find_site`), `1289-1305` | 在 `.text` 找 `p_fast`/`p_dictc`/`p_dictd`/`p_hc`/`p_hcp` 字节特征作为目标函数，再要求调用它且紧跟 `pre_*` 字节前缀的 `E8` **唯一**（`n==1`） | 工具只用自己的 Zydis 语义模板找 `fn`/`site`，不验证驱动的 `pre_*`/`p_*` 原算法是否指向同一位置 | **完整复刻驱动 `find_site` / `find_caller`（含 `pre_*` 唯一匹配）** 独立计算 6 个 `site` 与 6 个 `fn`，要求与工具 Zydis 结果 **逐一相等**，否则该项 `section_ok=0` |
+| 解压双点相邻关系 | `1305-1313` | `site_decompress = site_decompress_dict_prefix + 12`，且要求 `site_decompress_dict_prefix+5` 起 7 字节精确为 `EB 0A 48 89 44 24 20`，`+12` 处为 `0xE8`，`fn_decompress` 由 `q+13` 的 rel32 解出 | 工具用 Zydis 模板和 `jmp` 目标做结构核对，未直接核对精确字节 | 按驱动 `q[5..16]` 原始字节序列与 rel32 精确模拟，结果 `ds[2]`、`df[2]` 必须与 Zydis 一致且满足 `ds[2]==ds[3]+12` |
+| 容量常量 `0xF90` | `318-326`, `338-393` (`if (cap > 0xF90) cap = 0xF90`) | 4 个压缩 wrapper 都把目标容量 `dstCap` 上限截断在 `0xF90`（3984） | 已做双角色交集推导并与基线 `cap` 比对 | 保留并收紧：基线无 `cap` 或 `cap` 记录损坏、`cap != 基线 cap` 一律 `不支持` |
+| `r_clamp` 位置与指令字节 | `1196,1208`（写 `r_clamp+1` 的 4 字节）、`1329`（`s_clamp`）、`1340`（Zydis 解码检查）、`1358`（`PAGE` 节检查） | 原指令必须是 5 字节 `MOV r32, imm32`（`B9` = `mov ecx`），imm 在 `r_clamp+1` 且原值 `== 0x40000`；`s_clamp` 首命中即 `r_clamp`；**必须在 `PAGE` 节**（驱动只锁 `PAGE`） | 形状匹配只约束 `len==5 MOV r32,imm`，未限定无 REX `B8+r` 编码（如 `41 B8` 长 6 字节 imm 在 `+2` 会被写歪），也未核对 `imm==0x40000` 与 `s_clamp` 首命中 | 强制核对：位于 `PAGE` 节、首字节 `0xB8..0xBF` 且指令长 5、原 imm32 `== 0x40000`、且驱动 `zp_sig(s_clamp)` 模拟首命中等于工具 `r_clamp` |
+| `r_chk` 位置与指令字节 | `1197,1212-1213`（写 `r_chk+3` 的 4 字节 `nv-1`）、`1330`（`s_cmp`）、`1342`、`1359` | `r_chk` 指向 2 字节 `DEC`（`FF C8`），`r_chk+2` 必须是 5 字节 `CMP`（`3D` = `cmp eax, imm32`），imm 在 `r_chk+3` 且原值 `== 0x3FFFF`（满足 `imm_chk+1 == imm_clamp`）；**必须在 `.text` 节** | `of_match_rchk_shape` 只查 `DEC len=2` 和 `CMP len=5`，未排除 `41 FF C0` / `41 3D` 等带 REX 的 3/6 字节编码（导致 imm 不在 `r_chk+3`），也未在主侧核对 `0x3FFFF` | 强制核对：位于 `.text`、首字节 `0xFF` 且 `r_chk[2] == 0x3D`、`DEC` 长 2 且 `CMP` 长 5、原 imm `== 0x3FFFF` 且 `kimm + 1 == r_clamp_imm`、`zp_sig(s_cmp)` 模拟首命中等于工具 `r_chk` |
+| **`r_vspf` 覆写目标寄存器** | `1201-1206,1217`（`nv7 = {0xB8, imm32..., 0x90, 0x90}`）、`1331`（`s_vspf`）、`1344`、`1360` | **在 `r_vspf` 处固定覆写 7 字节 `B8 imm32 90 90`（即 `mov eax, imm32`）**，因此原指令目标寄存器**必须是 `RAX`**，且指令长度必须恰为 **7 字节**（覆写覆盖原 REX 前缀），位于 **`.text` 节** | 原形状匹配只写“7 字节 `MOV r64, [rbase+disp]`”，若目标是 `r11` 等其它 64 位寄存器，覆写 `mov eax,...` 会改错寄存器并残留对原寄存器的后续引用，导致严重逻辑/内存错误 | **`of_match_vspf_shape` 形状匹配后由 `run_driver_hard_assumptions` 严格核对并回写 `section_ok`**：首指令 `MOV` 长度恰 7、宽度 64、目标寄存器必须为 `RAX`（`ZYDIS_REGISTER_RAX`），机器码必须精确 `48 8B` 且 `ModRM.reg == 0`，后续下一条指令必须正好在 `r_vspf+7`，位于 `.text`；并核对 `zp_sig(s_vspf)` 首命中一致。目标非 `RAX` 一律 `不支持` |
+| **`r_ts` 入口前 5 字节** | `966`（`p_orig = {0x48,0x89,0x5C,0x24,0x10}`）、`979`、`1323`（`s_trim`）、`1346`、`1361`、`1466-1474` | **trim 跳板 `orig` 标签固定重放 5 字节 `48 89 5C 24 10`（`mov [rsp+0x10], rbx`）**，随后跳回 `r_ts+5`；入口 `r_ts` 覆写 5 字节 `E9 rel32`（`jmp cave_ts`） | 原 `r_ts` 模板第一条 `MOV [rsp+imm], reg` 把寄存器与栈槽位移都通配了，若入口是 `mov [rsp+0x18], rbp` 等其它形式，跳板仍重放 `rbx` 会破坏原栈帧保存 | **`r_ts` 候选过滤强制要求入口前 5 字节逐字节等于 `48 89 5C 24 10` 且为单条 5B 指令、位于 `.text`**；`find_r_ts_and_ws` 先套语义模板再按这 5 字节硬过滤，要求过滤后唯一，否则 `不支持`；并核对 `zp_sig(s_trim)` 首命中一致 |
+| `PspSystemPartition` | `1078`（`g_nt + 0xFC7EE0`）、`1350` | **驱动根本不使用工具算出的 `PspSystemPartition` 值**，而是写死解引用 `g_nt + 0xFC7EE0` 读取 8 字节全局指针 | 工具只要求 Zydis 找到的全局符号地址与 PDB 一致，哪怕它是 `0xFC4E98`（如 `.1742`）也会标 `一致` | 要求工具算出的 `PspSystemPartition` **必须精确等于 `0xFC7EE0`**，且落在非可执行映射数据节内、8 字节可读；否则 `不支持` |
+| `SmPartition` 偏移 | `1078`, `1351`（`psp + 0x18`） | 写死偏移 **`0x18`** | 只比对 Zydis 与单一来源一致性 | **必须精确等于 `0x18`**，否则 `不支持`（保持 PDB 侧“仅单一来源”如实标注） |
+| `+0x8B4` store size 偏移 | `1079`, `1199`, `1221-1222`（`smp + 0x8B4`） | 写死偏移 **`0x8B4`**（4 字节 `ULONG`，单位 MB） | 只比对 Zydis 与单一来源一致性 | **必须精确等于 `0x8B4`**，否则 `不支持`（保持 PDB 侧“仅单一来源”如实标注） |
+| `WorkingSetType` 偏移与掩码 | `962`（`p0 = {0xF6,0x81,0xB8,0x00,0x00,0x00,0x0F}` 即 `test byte [rcx+0xB8], 0xF`）、`970` | 跳板写死访问 `[rcx + 0xB8]` 并测试掩码 **`0x0F`**（`rcx` 为 `m`） | 从 `r_ts` 指令读出 `disp`/`mask` 后只检查 PDB 一致，若结构偏移或位宽变为 `0xB8`/`0x1F` 或别的值工具也报支持 | **`WorkingSetType_offset` 必须精确 `== 0xB8` 且 `WorkingSetType_mask` 必须精确 `== 0x0F`**，否则 `不支持` |
+| `MemCompression` 偏移与掩码（相对 `m`） | `963`（`p1 = {0x8B,0x81,0xFC,0x01,0x00,0x00, 0xA9,0x00,0x00,0x00,0x40}` 即 `mov eax,[rcx+0x1FC]` / `test eax,0x40000000`）、`972` | 跳板写死访问 `[rcx + 0x1FC]`（`rcx` 为 `m`）并测试 **`0x40000000`**（`EPROCESS.Flags3` bit 30） | 通过 `D_mc - m_base` 计算 `rel_m` 后只检查 Zydis/PDB 一致 | **`MemCompression_offset_rel_m` 必须精确 `== 0x1FC` 且 `MemCompression_mask` 必须精确 `== 0x40000000`**；另外核对 `m_base_offset_rel_eprocess + MC_rel_m == MC_offset_rel_eprocess` 结构自洽（自洽失败拉低整体 `driver_hard_checks_ok`） |
+| `m_base` / `MemCompression` 相对 EPROCESS 偏移 | 跳板未直接用绝对 EPROCESS 偏移（跳板用 `m` 相对值） | 驱动不直接补丁这些值，仅作文档与交叉验证参考 | 原有 Zydis + PDB UDT 链比对 | 保留 Zydis 与 PDB UDT 双重一致核对 + 上方 `m_base + rel_m == rel_eprocess` 自洽核对（不强求 `m_base` 等于某写死常数，避免误伤不影响跳板的变动） |
+| **`cave`（第一段）** | `869`（`find_cave(96)` 从 `g_text_start` 找首个 `>=96B` `0xCC`）、`1320`、`1354`、`1411-1419`（写 96B，6 个 16B 槽各放 `48 B8 imm64 FF E0`） | `.text` 内从 `.text` 起点开始的第一段连续 `>=96` 字节 `0xCC` 填充洞；`g_any_hook_written==0` 失败路径会恢复这 96B | 只检查在 `.text` 和长度 `>=96`，未查 `.pdata` | 必须位于 `.text`、连续 `>=96B` `0xCC`、**不与任何 `.pdata` `RUNTIME_FUNCTION` 重叠**，PDB 侧同时要求区间内无 PDB 公共符号地址 |
+| **`cave_ts`（第二段独立空位）** | `1264`（`cave_ts` 变量）、`1325`（`cave_ts = find_cave_from(0x6CF2F7, 96)`）、`1354`（`cave_ts < cave + 96 && cave_ts + 96 > cave` 拒绝）、`1465-1467`（写 69B 跳板） | 驱动从 **`0x6CF2F7`** 起在 `.text` 找第一段连续 `>=96B` 的 `0xCC` 作为 `cave_ts`，并要求不与第一段 `cave` 重叠 | 之前工具**根本没有 `cave_ts` 项**，完全不核对第二段洞 | **新增非辅助必检项 `IDX_CAVE_TS`**：严格按驱动 `find_cave_from(0x6CF2F7, 96)` 定位（与驱动实际写入地址一致），且要求位于 `.text`、连续 `>=96B` `0xCC`、与第一段 `cave` 的 `[cave, cave+96)` 不重叠、**且不与任何 `.pdata` `RUNTIME_FUNCTION` 重叠**（比驱动多一层 `.pdata` 保护），PDB 侧也做同样边界佐证 |
+
+### 关于 `cave_ts` 定位规则的特别说明
+
+在基线 `.10248` 的 `.text` 里，一共有 **4 段**连续长度 `>=96` 的 `0xCC` 区域：
+1. `0x6C4F95`（107 字节）—— 这是 `cave`（驱动 `find_cave(96)` 的第一段，写 6 个 codec 跳转桩）；
+2. `0x6CEE95`（107 字节）—— 位于 `0x6CF2F7` 之前；
+3. `0x6CF297`（105 字节）—— 从 `0x6CF2F7` 起继续累计的连续 `0xCC` 只有 9 字节就遇到非 `0xCC` 代码，凑不够 96；
+4. `0x6CFB8A`（118 字节）—— 从 `0x6CF2F7` 往后扫描遇到的第一段满足 `>=96` 的 `0xCC`，即**驱动 `find_cave_from(0x6CF2F7, 96)` 实际返回并写入 69 字节跳板的地址**。
+
+`cave_ts` 是驱动变量名（`cave` 对应第一段主洞，`cave_ts` 对应驱动实际选用的第二段独立洞），工具与驱动保持
+同一取值规则（即驱动真正打补丁的位置），再额外加上“不与第一段 `cave` 重叠、不与任何 `.pdata` 函数重叠”
+的严格核对，保证工具报告的地址就是驱动真正会写跳板的地址。
+
+## 7. Zydis 主来源原理（不写死随版本变化的操作数）
+
+### 7.1 CFG 真实指令起点位图 `g_valid`
+
+工具只用 `.pdata` 中 `RUNTIME_FUNCTION` 的起始地址作为种子做控制流图（CFG）递归下降解码，并在可执行节内
+补充全量 `0xE8` 直接调用目标的 CFG 遍历（以及 `0xCC` 填充之后的函数叶子入口恢复），建立 `g_valid[rva]`
+指令起点位图。所有扫描循环只遍历 `g_valid[r]==1` 的真实指令起点，并用 Zydis 精确解码核对指令长度，
+不会把指令中间的操作数立即数字节误当成下一条指令开头。
+
+### 7.2 语义模板与参数准备指纹
+
+- **6 个 codec 入口模板**（`fn[0..5]`）：用助记符序列、操作数宽度与类型（寄存器/内存/立即数）、寄存器角色
+  依赖关系定位 `.pdata` 函数入口，栈帧大小、结构体内部位移、跳转目标通配；再由唯一 `fn` 枚举全可执行节
+  直接 `E8` 调用点唯一确定 `site`。
+- **参数准备 `compute_slot_prep`**：对每个 `site` 前的 8 个槽（`rcx, rdx, r8, r9` 及
+  `[rsp+0x20..0x38]`）做 CFG 逆向 BFS 到达定义分析（支持帧指针归一化，如把 `[r11-0x58]` 还原为
+  `[rsp+0x20]`），将每条到达路径的指令形式归一为 `<mn>:w<width>:<src>`，distinct 排序拼接为
+  `canonical` 指纹，再与基线 profile 精确字符串比对。`;entry=1` 表示路径一直回溯到外层函数入口（未在内层
+  改写该参数），`;callstop=1` 表示被中间 `CALL` 截断（易失寄存器不再追过调用）。
+- **压缩容量常量**：对 `SmStoreCompressBuffer` 全部直接调用点的 `r9d`（第 4 参）做 CFG 逆向 BFS 收集
+  立即数来源集合 A（其中包含主分支 `0xF90` 和另一分支 `0x2000`），再收集同一 `.pdata` 函数内 `call` 之后
+  对输出字节数做无符号上限比较的 `CMP r32, imm` + `JBE/JNBE` 立即数集合 B，取交集 `A ∩ B`（不硬编码数值，
+  基线交集唯一为 `0xF90`）。
+
+## 8. PDB 独立来源方法与“仅单一来源”
+
+PDB 侧由 `of_pdb.c` 用 DbgHelp 离线加载，先严格验证 `SymType == SymPdb`、GUID、`Age` 与 `PdbUnmatched == 0`。
+各项 PDB 来源如实分为以下几类：
+
+| 类别 | 项目 | PDB 侧方法 |
+|---|---|---|
+| 精确符号名 | 6 `fn`（精确名 `LZ4_compress_fast_extState_fastReset`、`RtlLz4CompressDictPrefix`、`RtlLz4Decompress`、`RtlLz4DecompressDict`、`RtlLz4HCCompress`、`RtlLz4HCCompressDictPrefix`）、`PspSystemPartition`、`MiTrimOrAgeWorkingSet`（`r_ts`） | `SymEnumSymbolsW` 收集全部符号后做区分大小写 `strcmp` 精确匹配（`count == 1`），函数项还要求 `RVA` 等于 `.pdata` `BeginAddress` |
+| 符号目标调用点 | 6 `site` | 用 PDB 独立得到的 `fn_pdb[i]` 扫直接 `E8` 调用点（唯一），并用 `SymFromAddrW` 验证其所在函数符号名为 `SmStoreCompressBuffer`（0/1/4/5）或 `SmStoreDecompressBuffer`（2/3） |
+| PDB 区间限定 Zydis 匹配 | `r_clamp`（在 `SmpDirtyStoreCreate` 区间内）、`r_chk`（在 `*SmStStart*` 子串匹配的唯一符号区间内，且 CMP imm+1 == PDB 区间 r_clamp imm）、`r_vspf`（在 `MiStoreExtendVirtualPagefile` 区间内） | 函数区间来自 PDB 符号名与 `.pdata` 边界，区间内用共享的指令形状函数独立匹配，区间值与主来源独立计算 |
+| PDB UDT 结构体字段 | `WorkingSetType_offset`/`mask`（`_MMSUPPORT_FULL.Instance.Flags.WorkingSetType`）、`MemCompression_offset_rel_eprocess`/`mask`/`rel_m`（`_EPROCESS.MemoryCompressionProcess` 位域与 `.Vm` 基址）、`m_base_offset_rel_eprocess`（`_EPROCESS.Vm`）、`aux_PartitionObject_off` | `SymEnumTypesW` 取 UDT 类型 ID 后调用 `TI_GET_OFFSET`/`TI_GET_CHILDRENCOUNT`/`TI_FINDCHILDREN`/`TI_GET_LENGTH`/`TI_GET_BITPOSITION`（严格区分位域与非位域，位域要求宽度 1..64） |
+| PDB 符号/边界佐证（非符号直算） | `cave`、`cave_ts` | 公开 PDB 没有 code-cave 符号，工具**不谎称由 PDB 符号直接算出洞地址**；而是用 PDB 符号表和 `.pdata` `RUNTIME_FUNCTION` 区间证明目标区间是一段不与任何函数或公共符号重叠的独立 `0xCC` 填充区，并在 `pdb_source` 中明确写明该佐证方式 |
+| 仅单一来源 | `SmPartition_offset`、`SmPartition_store_size_off` | 微软公开 PDB 不含对应私有分区结构定义（检查了 10 个候选私有类型名），明确标 `pdb_found=false`、`pdb_source` 写明“仅单一来源” |
+
+## 9. 负面测试（自包含脚本 `tests/test_negative.py`）
+
+`tests/test_negative.py` 是纯 Python 3 标准库脚本，只在系统临时目录（或 `--work-dir` 指定的仓库外目录）
+生成被修改的 PE/profile 副本，测试结束自动删除（`--keep-work` 可保留调试，但请勿放入 Git 仓库目录）。
+它使用 `subprocess.run(..., creationflags=CREATE_NO_WINDOW)` 调用工具，自身不弹窗、不联网、不碰驱动或 VM。
+
+运行方法：
 
 ```bash
-offset_finder.exe \
-  --pe <path-to-ntoskrnl.exe> \
-  --pdb-dir <local-dir-containing-ntkrnlmp.pdb> \
-  --json-out <result.json> \
-  [--label <version-label>] \
-  [--profile-out <out.profile>] \
-  [--baseline-profile <baseline.profile>]
+python tools/offset_finder/tests/test_negative.py \
+  --exe /path/to/offset_finder.exe \
+  --baseline-pe /path/to/baseline/ntoskrnl.exe \
+  --baseline-pdb-dir /path/to/baseline/pdb_dir
+# 退出码 0 表示全部通过；任何一项未按预期拒绝都会返回非 0 并打印 FAIL 项
 ```
 
-| 参数 | 说明 |
-|---|---|
-| `--pe` | 输入的 `ntoskrnl.exe` 文件路径（只读）。 |
-| `--pdb-dir` | 包含匹配 `ntkrnlmp.pdb` 的本地目录（不允许带 `srv*`）。 |
-| `--json-out` | 结果 JSON 输出路径（UTF-8）。JSON 中只记录 `ntoskrnl.exe` / `ntkrnlmp.pdb` 的**文件名（basename）**，不写完整本机路径。 |
-| `--label` | 报告标签（一般填版本号，如 `10.0.26100.10248`），仅用于展示。 |
-| `--profile-out` | 导出本次算出的 6 个调用点参数准备指纹与压缩容量常量到 `.profile` 文件（行文本、Tab 分隔）。 |
-| `--baseline-profile` | 读入基线 `.profile` 文件，逐项精确比对参数准备指纹与 `0xF90` 容量常量。 |
+覆盖的测试用例（共 16 项）：
 
-**退出码约定**（与整体判定结果解耦，便于批量收集其它版本试跑结果）：
+| # | 测试项 | 变异方式 | 预期结果（实测均 PASS） |
+|---|---|---|---|
+| 0a | 纯生成基线模式标识 | `--profile-out` 不带 `--baseline-profile` | `verdict="仅生成基线，未判定"`、`supported=false` |
+| 0b | 正向自检 | 用刚生成的基线跑原封未动的基线 PE | `verdict="支持"`、`non_aux_ok=27/27` |
+| 1a | **换寄存器（RAX → RDX）** | 把 `r_vspf` 处 ModRM 字节（`r_vspf+2`）从 `0x81` 改为 `0x82`（目标寄存器 `rax` → `rdx`） | 必须判 `不支持`，`r_vspf.ok=false` |
+| 1b | **换寄存器（RAX → R8）** | 把 `r_vspf` 处 REX 前缀 `0x48` 改为 `0x4C`（REX.W + REX.R，`mov r8, [rcx+...]`，仍为 7 字节） | 必须判 `不支持`，`r_vspf.ok=false` |
+| 2 | **改 `r_ts` 入口字节** | 把入口第 5 字节 `0x10` 改为 `0x18`（`mov [rsp+0x10],rbx` → `mov [rsp+0x18],rbx`，其余函数体不变） | 必须判 `不支持`，`r_ts.ok=false` |
+| 3a | **缺第二段空位 `cave_ts`** | 保留第一段 `cave` 的 `0xCC`，把 `0x6CF2F7` 之后 `.text` 内所有 `0xCC` 改为 `0x90` | 必须判 `不支持`，`cave_ts.found=false`、`cave.found=true` |
+| 3b | **`cave_ts` 与 `.pdata` 重叠** | 在 `0x6CF2F7` 之后某 `.pdata` 函数内部涂出 96 字节 `0xCC` 并抹掉更前面的候选段 | 必须判 `不支持`，`cave_ts.section_ok=false` |
+| 4a | **缺基线（完全不带参数）** | 不传 `--baseline-profile` 也不传 `--profile-out` | 必须判 `不支持` |
+| 4b | **缺基线（文件不存在）** | 指向不存在的 profile 路径（读取失败） | 必须判 `不支持`，`baseline_profile.valid=false` |
+| 5a | **损坏基线（篡改槽位）** | 把 `s\t0\tslot\t0\t` 的值加上 `TAMPERED_` 前缀（行数格式仍合法） | 必须判 `不支持`，`prep[0].param_prep_consistent=false` |
+| 5b | **损坏基线（截断）** | 删掉最后 2 行（含尾标记） | 必须判 `不支持`，`baseline_profile.valid=false` |
+| 5c | **损坏基线（缺行但保留假尾标记）** | 删除 1 行槽位但保留 `end\tOF_PROFILE_V2\t55` | 必须判 `不支持`（行数 56 ≠ 57） |
+| 5d | **损坏基线（旧/错文件头）** | 把首行改为 `OF_PROFILE_V1` | 必须判 `不支持` |
+| 5e | **损坏基线（改容量常量）** | 把 `cap\tF90\t1\t1` 改为 `cap\t1000\t1\t1` | 必须判 `不支持` |
+| 5f | **损坏基线（二进制垃圾）** | 写入含 NUL 字节的二进制垃圾 | 必须判 `不支持` |
+| 加 | `r_clamp` 立即数篡改 | 把 `r_clamp+1` 的 `0x40000` 改成 `0x80000` | 必须判 `不支持`（驱动 `ABORT_DEC` 同款检查） |
 
-- `0`：分析流程已执行完成且结果 JSON 已成功写出。此时 `verdict` 可能是 `"支持"`，也可能是 `"不支持"`，以 JSON 内字段为准。
-- `2`：命令行参数缺失/未知、输入文件不是有效 x86-64 PE、PE 映射失败或输出文件写入失败。PDB 加载失败、RSDS 不匹配不会返回 `2`，而是写入 JSON（`pdb.error` 或各项 `pdb_source` 说明原因）并判 `verdict = "不支持"`。
+## 10. 三版本重跑结果对比（实测）
 
-## 4. 输出 JSON 结构与判定规则
+基线 `10.0.26100.10248` 生成 `baseline.profile`（趟 1 `verdict="仅生成基线，未判定"`），趟 2 及两个其它版本
+全部使用同一个 `--baseline-profile` 判定：
 
-顶层主要字段：
+| 内核版本 | 修改前判定 | 修改后判定 | 必检项通过数 | 参数准备通过数 | 驱动硬核对通过数 | `driver_rsds_whitelist_match` | `cave` | `cave_ts` |
+|---|---|---|---|---|---|---|---|---|
+| `10.0.26100.10248`（基线） | `支持`（26/26） | **`支持`** | **27/27** | 6/6 | **37/37** | `true` | `0x6C4F95` | **`0x6CFB8A`** |
+| `10.0.26100.10068` | `支持`（26/26） | **`支持`** | **27/27** | 6/6 | **37/37** | **`false`** | `0x6C4905` | **`0x6CF58A`** |
+| `10.0.26100.1742` | `不支持`（9/26） | **`不支持`** | **7/27** | 0/6 | 9/37 | `false` | `0x687E95` | **`0x0`（找不到）** |
 
-- `verdict`（`"支持"` / `"不支持"`）、`supported`（布尔）、`verdict_reasons`（不通过原因汇总）。
-- `pe`：PE TimeDateStamp、SizeOfImage、ImageBase、RSDS GUID（紧凑大写 hex）、RSDS 原始 20 字节 hex、RSDS Age、`.pdata` 函数数。
-- `pdb`：`loaded`、`verified`（`SymType == SymPdb` 且 `PdbSig70 == PE RSDS GUID` 且 `PdbAge == PE RSDS Age` 且 `PdbUnmatched == 0`）、`pdb_sig70`、`pdb_age`、`pdb_unmatched`、`pdb_name_base`、`total_symbols`、`error`。
-- `compress_capacity`：从指令立即数推导出的压缩容量常量（基线 `0xF90` = 3984）、`found`、`unique` 与完整数据流溯源/上限校验证据链 `provenance_trace`。
-- `items`：每个位置/偏移一项，包含：
-  - `key`、`label`、`value` / `value_hex`、`found`、`unique`、`candidate_count`（支持该结论的指令位置数或匹配候选数）、`section_ok`（所在节驻留期望是否满足）；
-  - `single_source_only`（是否为 PDB 无记录的私有结构字段）、`auxiliary`（附加交叉印证项，不纳入整体门槛）；
-  - `source`（Zydis 主来源文字说明与指令证据）、`pdb_value` / `pdb_value_hex`、`pdb_found`、`pdb_unique`、`pdb_source`（PDB 侧来源方法类型与证据，如实说明是符号直接定位、PDB 函数范围内匹配、UDT 字段类型信息还是边界佐证）；
-  - `consistent`（是否一致）、`status`（状态中文标签）、`ok`（该项是否通过）。
-- `param_prep_checks`：6 个调用点各自的 8 个参数槽到达定义指纹（`canonical` 用于比较、`pretty` 便于人工阅读）、`dstcap_slot_idx`/`dstcap_from_r9d`、`param_prep_consistent`、`param_diff` 与调用点前约 12 条指令的证据文本 `evidence`。
-
-**逐项 `status` 取值与判定规则**：
-
-1. Zydis 主来源 `!found` → `status = "找不到"`；`!unique` → `"不唯一"`；`section_ok == 0` → `"节驻留或结构校验不符"`（包含解压双调用相邻 `JMP`/`MOV`/`CALL` 结构交叉校验不通过的情况）。以上均 `consistent = 0`、`ok = 0`。
-2. 私有结构字段项（`single_source_only == 1`，仅 `SmPartition_offset` 和 `SmPartition_store_size_off` 两项）：公开 PDB 不导出对应私有结构体字段（工具会实际枚举 PDB 类型记录核实并在 `pdb_source` 写明）。当 Zydis 主来源 `found && unique && section_ok` 时，`consistent = 1`、`status = "仅单一来源"`、`ok = 1`；若主来源找不到或不唯一，同样判 `不支持`。它们会在结果中显著区别于双源一致的项（`status` 与 `single_source_only` 字段同时标明）。
-3. 其余非 `auxiliary` 项要求 PDB 独立来源 `pdb_found && pdb_unique` 且 `value == pdb_value`：
-   - PDB 未找到 → `status = "PDB侧未找到"`；
-   - PDB 侧不唯一 → `status = "PDB侧不唯一"`；
-   - 两边数值不等 → `status = "不一致"`；
-   - 满足全部条件 → `consistent = 1`、`status = "一致"`、`ok = 1`（`cave` 走 PDB 符号表与 `.pdata` 函数边界独立佐证模式，`pdb_source` 明确写明 PDB 没有 cave 符号）。
-4. 6 个调用点（`site_*`）的 `ok` 除上述值一致外，还必须满足对应 `param_prep_consistent == 1`（8 个参数槽与基线 profile 一致 + 4 个压缩调用点的容量常量 `0xF90` 与基线一致且自身唯一）。
-5. `auxiliary == true` 的 2 个交叉印证附加项（`aux_SmpGetProcessPartition_fn`、`aux_PartitionObject_off`）照常输出 `value`/`pdb_value`/`status`/`ok`，但不参与整体判定门槛。
-6. 任一非 `auxiliary` 项 `ok == 0`、任一 `param_prep_consistent == 0` 或 PDB 身份核验未通过 → `overall_supported = 0`、`verdict = "不支持"`，并在 `verdict_reasons` 逐条列出原因。**任何情况下不取候选均值、不选“最像”的值、不写死基线答案兜底。**
-
-## 5. 参数准备指纹与 `.profile` 两趟自举用法
-
-驱动的 6 个 codec 包装函数（`src/zstdmem.c`）依赖调用点的参数准备方式一致。工具对每个 `site` 用所在 `.pdata` 函数的 CFG 做逐参数槽逆向到达定义（reaching definitions）分析，分析 8 个参数槽：4 个寄存器（`rcx`、`rdx`、`r8`、`r9`）和 4 个栈参数槽（call 点处 `rsp+0x20`、`rsp+0x28`、`rsp+0x30`、`rsp+0x38`，即 `arg5`..`arg8`）：
-
-- 栈地址统一换算为相对 call 点前 `rsp` 的有符号偏移，并通过逐节点跟踪 `rsp`/`rbp`/`r11` 等帧指针偏移，使 `mov [r11-0x58], r9d` 与 `mov [rsp+0x20], r9d` 这类等价写法归一化为同一槽位与来源。
-- 每个槽位的指纹 `canonical` 由规范化到达定义集合排序拼接（`mnemonic:width:来源`），来源区分为 `zero`、`imm=0x...`（32 位写入掩码到 32 位）、`reg=<寄存器>`、`stkoff=<相对 call rsp 偏移>`、`lea_stk`、`mem[<base>]`、`lea[<base>]`、`mem_glob` 等，并追加 `;entry=<是否可达函数入口未写> ;callstop=<是否遇 call 截断>`。寄存器大小写、帧布局偏移、结构体内部字段位移均被归一化或通配，只保留调用约定相关的参数来源与位置差异。
-
-`.profile` 格式（纯 ASCII、Tab 分隔）：
-
-```
-OF_PROFILE_V1
-cap	<F90十六进制(不带0x)>	<found 0/1>	<unique 0/1>
-s	<0..5>	dstcap	<dstcap_from_r9d 0/1>	<dstcap_slot_idx>
-s	<0..5>	slot	<0..7>	<canonical 字符串>
-...（每个 site 8 行 slot）
-```
-
-推荐两趟流程：
-
-1. **趟 1（生成基线指纹）**：对基线 `10.0.26100.10248` 加 `--profile-out baseline.profile` 导出指纹。此时未提供 `--baseline-profile`，各 `param_prep_consistent` 采用结构自检（site 唯一且 8 槽均可分析、压缩点 `dstCap` 槽来自 `r9d` 且容量常量唯一）。
-2. **趟 2（统一对照基线正式比对）**：对基线以及所有其它试跑版本，全部传入同一个 `--baseline-profile baseline.profile` 运行，逐项精确比较指纹与容量常量。工具源码中不硬编码任何基线数值答案，基线期望值断言由外部测试脚本完成。
-
-## 6. Zydis 主来源原理（不写死随版本变化的操作数）
-
-### 6.1 CFG 真实指令起点位图 `g_valid`
-
-整段线性 `cur += len` 扫描会撞进函数内嵌跳转表而错位，且只扫 `.text` 会漏掉 `PAGE` 等可执行节中的调用。本工具：
-
-1. 解析 PE `.pdata` 的 `RUNTIME_FUNCTION`（去重排序），对每个函数区间 `[BeginAddress, EndAddress)` 做递归下降 CFG 遍历，跟随 `COND_BR` 目标与 fall-through、`JMP` 目标，遇 `RET`/`JMP`/`INT3`/`HLT`/`UD2` 停止（跳转目标必须落在合法区间内）。
-2. 再以连续 `>=2` 个 `0xCC` 之后的代码块作为补充种子遍历叶子小块，得到全可执行节的有效指令起点位图 `g_valid[rva]`。
-3. `of_next_ins` / `of_prev_ins` 只在 `g_valid` 指令起点之间衔接；查找对目标函数 `fn` 的直接调用时，先用字节 `0xE8 + rel32` 预筛，再要求 `g_valid[p]` 且 Zydis 在 `p` 精确解码出长度 5 的 `CALL`（覆盖全部 `IMAGE_SCN_MEM_EXECUTE` 节）。
-
-### 6.2 语义模板与操作数直读
-
-所有偏移、掩码、RVA 均从匹配到的指令操作数中读取（`mem.disp.value`、`imm.value.u`、`of_abs_target` 等）。匹配模板只约束助记符、操作数类型（寄存器/内存/立即数）、位宽与寄存器数据流角色绑定；**栈帧大小、结构体内部偏移立即数、常量立即数、`call/jcc` 相对目标全部通配**。
-
-非循环推导 DAG（每一步只依赖已确定的更前步骤）：
-
-1. **6 个 codec 目标函数 `fn[0..5]`**（索引顺序与 `src/zstdmem.c` 的 `g_hk[0..5]` 一致）：
-   - `[0]` `LZ4_compress_fast_extState_fastReset`（入口 `mov rax,rsp` home-space 保存序列）
-   - `[1]` `RtlLz4CompressDictPrefix`
-   - `[2]` `RtlLz4Decompress`
-   - `[3]` `RtlLz4DecompressDict`（驱动里符号/注释记作 dict-prefix 解压包装对应目标）
-   - `[4]` `RtlLz4HCCompress`
-   - `[5]` `RtlLz4HCCompressDictPrefix`
-   各自入口语义模板在全部 `.pdata` 函数入口中匹配（基线要求候选数恰为 1）得到 `fn[i]`。
-2. **6 个 codec 调用点 `site[i]`**：扫描全可执行节中对 `fn[i]` 的直接 `E8` 调用点，要求恰为 1 个且位于 `.text`。另外对解压对 `[3]`/`[2]` 独立验证相邻控制流结构：`site[3]` 后紧跟 `JMP` → 一条 `mov [rsp+d], reg` → `site[2]`，且 `JMP` 目标 == `site[2]` 之后的下一条指令、`site[2]` 的调用目标等于独立模板查到的 `fn[2]`（不写死 `12` 字节偏移或 `EB 0A`）。`site` 与 `fn` 的 PDB 核对也独立按 PDB 函数符号重新计算。
-3. **`r_clamp`**：5 字节 `MOV r32,imm32` + `CMP r64,r64`（含同寄存器）+ `CMOVNB r64,r64` + `XOR r32`，`imm` 从 `MOV` 立即数操作数读出（基线 `0x40000`），要求全可执行段唯一且在 `PAGE` 节（`strcmp` 精确匹配节名 `"PAGE"`，避免误配 `PAGEVRFD`）。
-4. **`r_chk`**：2 字节 `DEC r32`（`r_chk` 指向 `DEC` 本身，驱动写 `r_chk+3`）+ 5 字节 `CMP r32,imm`（`r_chk+2`）+ `Jcc`，要求 `imm + 1 == r_clamp` 的 `imm`（基线 `0x3FFFF + 1 == 0x40000`），位于 `.text`。
-5. **`r_vspf`**：10 步数据流模板（7 字节 `MOV r64,[rbase+disp]` + `MOV r32,[rbase+disp2]` + `ADD` + `AND` + `CMP` + `CMOVBE` + `CMP r32,r32` + `Jcc` + `CMP dword [rbase+disp3],imm` + `Jcc`），位移与立即数全通配，位于 `.text`。
-6. **`r_ts` 与 `WorkingSetType` 偏移/掩码**：匹配 `MiTrimOrAgeWorkingSet` 入口约 20 步寄存器编排模板（home-space 保存 + 7 `PUSH` + `SUB rsp` + `[rcx+disp]` 标志装载 → `shr`/`cmp` 分支 → `test` 低 8 位掩码分支）。`r_ts` 取入口地址；`WorkingSetType_offset` 从 `[rcx+disp]` 指令的 `mem.disp` 读出，`WorkingSetType_mask` 从 `TEST` 指令 `imm` 读出。
-7. **`SmPartition` 指针偏移（`d_smp`）与 `+0x8B4` 容量偏移（`D_cap`）**：
-   - `F_dirty` = 包含 `r_clamp` 的 `.pdata` 函数（`SmpDirtyStoreCreate`）。
-   - 在 `F_dirty` 全部调用点内回溯，匹配 `call F_getpart` → 在 `RAX` 未覆写时 `MOV rCapReg32, [RAX+D_cap]` → `TEST rCapReg` → 在 `call F_dirty` 前最后以 `mov edx/rdx, rCapReg` 把该值作为第 2 参数（跨 `CALL` 跟踪易失性寄存器截断）的传参序列。要求收集到的所有不同 `(F_getpart, D_cap)` 组合中 `F_getpart` 唯一且 `D_cap` 唯一（`D_cap` 从指令位移读出）。
-   - 验证 `F_getpart` 函数体恰为 3 条指令叶函数：`MOV rTmp64, [RCX+d1]` → `MOV rax64, [rTmp64+d_smp]` → `RET`。从第二条 `MOV` 读 `d_smp`，第一条读 `d1`（分区对象指针在 `EPROCESS` 的偏移，作为附加项 `aux_PartitionObject_off`）。
-8. **`PspSystemPartition` 全局 RVA**：Rule A 两级链式解引用：`MOV rG64, [RIP+disp]`（`G` 位于非可执行节）→ 限定条数内 `MOV rS64, [rG+d_smp]`（`d_smp` 取上面推得的偏移）→ `rS` 未覆写前访问 `[rS+D_cap]` 或 `[rS+(D_cap-4)]` 的 32 位字段。要求不同 `G` 值数量恰为 1（允许有多处指令引用同一个 `G` 相互印证）。
-9. **`MemCompression` 标志相对 `EPROCESS` 偏移（`D_mc`）与掩码（`M_mc`）**：在 `F_getpart` 全部直接调用点前后各 160 条真实 `g_valid` 指令范围内，筛选非栈基址（排除 `RSP`/`RBP`/`R11`/`R12`）32 位单比特 `TEST [reg+disp], imm`（`disp > 0x100`，`imm` 为 2 的幂）。按不同 `(disp, mask)` 组合统计，要求组合数恰为 1。
-10. **`m`（工作集结构）相对 `EPROCESS` 基址偏移 `m_base` 与 `MemCompression` 相对 `m` 偏移**：扫描 `LEA rM, [rEP + D]` → 随后以 `MOV RCX, rM` 把 `rM` 作为第一参数 → `CALL` 到访问 `[RCX + disp_ws]`（`disp_ws` 为已推导的 `WorkingSetType` 偏移）的工作集处理函数，且外层函数中以 `rEP` 访问过 `D_mc` 或 `d1` 字段（确认 `rEP` 是 `EPROCESS` 指针）。要求不同 `D` 值恰为 1 得 `m_base`；`MemCompression_offset_rel_m = D_mc - m_base`（附加项 `m_base_offset_rel_eprocess` 直接输出 `m_base` 供核对）。
-11. **`cave`**：`.text` 节 `[VA, VA+vsize)` 内首个连续 `>= 96` 个 `0xCC` 的填充段起始 RVA，与驱动 `find_cave(96)` 规则定义一致（首匹配规则本身唯一确定，不随机挑选其它洞）。
-
-## 7. PDB 独立来源方法与“仅单一来源”如实说明
-
-所有 PDB 核查在确认 `PdbSig70 == PE RSDS GUID`、`PdbAge == RSDS Age`、`PdbUnmatched == 0`、`SymType == SymPdb` 之后才执行。PDB 侧**不读取** Zydis 主来源推导出的数值作为输入（`site` 用 PDB 自己的 `fn` 符号地址找调用点，`r_chk` 用 PDB 自己区间找到的 `r_clamp` 立即数做 `imm+1` 核对）。各来源方法类型在 `pdb_source` 中如实写明：
-
-| 项目 | PDB 侧方法类型 | 说明 |
-|---|---|---|
-| `fn[0..5]` | PDB 公共函数符号精确名 | 精确 `strcmp` 查 `LZ4_compress_fast_extState_fastReset`、`RtlLz4CompressDictPrefix`、`RtlLz4Decompress`、`RtlLz4DecompressDict`、`RtlLz4HCCompress`、`RtlLz4HCCompressDictPrefix`（要求命中数 = 1），并核对地址恰为 `.pdata` `BeginAddress`。 |
-| `site[0..5]` | PDB 函数符号目标地址 + `E8` 调用点扫描 + `SymFromAddrW` enclosing 符号核对 | 目标地址来自 PDB 的 `fn` 符号，调用点必须在 `SmStoreCompressBuffer` 或 `SmStoreDecompressBuffer` 内且唯一。 |
-| `PspSystemPartition` | PDB 全局数据符号精确名 | 直接 `strcmp` 精确匹配。 |
-| `r_ts` | PDB 函数符号精确名 `MiTrimOrAgeWorkingSet` | 直接 `strcmp` 精确匹配。 |
-| `r_clamp` | PDB 函数符号 `SmpDirtyStoreCreate` 限定 `.pdata` 区间 + 区间内独立 Zydis 匹配 | 区间边界来自 PDB 符号，不是 Zydis 全镜像结果；`pdb_source` 如实写明这一点。 |
-| `r_chk` | PDB `*SmStStart*` 符号（`SMKM_STORE<SM_TRAITS>::SmStStart`）限定 `.pdata` 区间 + 区间内独立匹配 | 精确名 `SmStStart` 不存在，故按子串匹配并要求符号数 = 1；`CMP` 立即数与 PDB 侧 `r_clamp` 立即数满足 `imm+1` 关系。 |
-| `r_vspf` | PDB 函数符号 `MiStoreExtendVirtualPagefile` 限定 `.pdata` 区间 + 区间内独立匹配 | 同上。 |
-| `WorkingSetType_offset` / `WorkingSetType_mask` | PDB UDT 字段偏移与位域属性（不读任何指令） | `_MMSUPPORT_FULL.Instance` → `_MMSUPPORT_INSTANCE.Flags` → `_MMSUPPORT_FLAGS.WorkingSetType`（位域用 `TI_GET_LENGTH` 有效返回且位宽 >0 判定，掩码 `((1<<bits)-1)<<bitpos`）。 |
-| `m_base_offset_rel_eprocess`、`MemCompression_offset_rel_eprocess`、`MemCompression_mask`、`MemCompression_offset_rel_m` | PDB `_EPROCESS` UDT 字段/位域属性 | `Vm` 偏移得 `m_base`；位域 `MemoryCompressionProcess` 的 `TI_GET_OFFSET`（与 `Flags3` 字段偏移交叉核对）得 EPROCESS 偏移，`bitpos`/`bits` 得掩码；两者相减得相对 `m` 偏移。 |
-| `cave` | PDB 无 code-cave 符号，采用 PDB 符号表与 `.pdata` 函数边界独立佐证 | 证明 `[cave, cave+run_len)` 内不含任何 PDB 公共符号地址、不与任何 `.pdata` 函数区间重叠、位于 `.text` 内，并在 `pdb_source` 给出前后最近 PDB 符号名与地址。 |
-| `SmPartition_offset`、`SmPartition_store_size_off` | 公开 PDB 不含该私有结构字段 → **仅单一来源** | 工具实际用 `SymEnumTypesW` 枚举类型记录确认候选私有分区结构名不存在，明确标 `status = "仅单一来源"`，不伪造 PDB 值。 |
-| 附加项 `aux_*` | PDB 函数符号 `SmpGetProcessPartition` / `_EPROCESS` 成员 `PartitionObject` 偏移 | 交叉印证 `F_getpart` 与 `d1`（`+0x758`）确为进程分区访问路径。 |
-
-## 8. 已知待改项（本次按任务要求不改驱动源码）
-
-`src/zstdmem.c` 第 893 行的注释：
-
-```c
-/* ---- Zydis-based dynamic site location (build-independent patching) ---- */
-```
-
-其中 **“build-independent patching” 表述不准确**。驱动当前实际上只对 `g_rsds_want` 白名单锁定的单一内核构建有效，除使用 Zydis 做打补丁前指令长度校验外，定位逻辑大量依赖写死的地址、裸字节特征（含未通配的结构偏移/立即数）和固定字节位移：
-
-1. **RSDS 白名单绑定单一构建**：`g_rsds_want`（`src/zstdmem.c` 约第 91–95 行）写死 `10.0.26100.10248` 的 20 字节 RSDS 标识；`zp_check_rsds`（约第 760–763 行）不匹配即拒绝，`DriverEntry` 在约第 1280 行返回 `STATUS_REVISION_MISMATCH`。
-2. **关键全局与私有结构偏移直接写死**：
-   - `PspSystemPartition` 全局 RVA `0xFC7EE0` 写死（`DriverEntry` 约第 1350 行，统计 IOCTL 中约第 1078 行同样写死）；
-   - `SmPartition` 指针偏移 `+0x18`（约第 1351、1078 行）与容量字段偏移 `+0x8B4`（`zp_apply_store_caps` 约第 1199、1221、1222 行及约第 1079 行）写死，源码注释自己也承认 “tied to the RSDS-validated kernel build”（约第 37–38 行）。
-3. **6 个 codec 调用点依赖裸字节 `memcmp` 前缀且未通配结构偏移/立即数**：`p_fast`/`p_dictc`/`p_dictd`/`p_hc`/`p_hcp` 与 `pre_*`（约第 1289–1299 行）由 `find_site`/`find_caller`（约第 870–891 行、第 926–935 行）在 `.text` 做裸字节 `memcmp`。特征中含写死的结构体字段位移（如 `0x4028`、`0x440`）和精确指令编码；Zydis 只用于事后长度/助记符验证，不用于从操作数推导。
-4. **解压非 dict 调用点由固定字节偏移 `+12` 推出**：约第 1305–1312 行硬编码 `q[5..12]` 等于 `EB 0A 48 89 44 24 20 E8` 并写死 `site_decompress = site_decompress_dict_prefix + 12`。
-5. **其余补丁点裸字节特征含写死立即数与起点偏移**：
-   - `s_trim`（约第 1323 行）含 `WorkingSetType` 位移 `0xB8` 字节；`cave_ts` 起点 `0x6CF2F7` 写死（约第 1325 行 `find_cave_from(0x6CF2F7, 96)`），不是版本无关推导。
-   - `s_clamp`、`s_cmp`、`s_vspf`（约第 1329–1331 行）把 `0x40000`、`0x3FFFF` 等上限立即数以及 `+0x41C8`/`+0x4BC` 字段位移写进裸字节特征；约第 1340–1347 行 decode 检查里 `0x40000`/`0x3FFFF` 也写死。
-   - `cave`/`r_clamp`/`r_chk`/`r_vspf`/`r_ts` 扫描范围与默认 `.text` 边界常量 `g_text_start`/`g_text_end` 初值（约第 107 行）也是基线固定值（虽 `zp_text_init` 会更新节边界，但扫描仍限 `.text`/`zp_sig` 特定范围）。
-6. **trim 跳板字节模板写死结构偏移与掩码**：`zp_build_ts_tramp`（约第 960–966 行）把 `+0xB8`、`0xF`（`WorkingSetType`）、`+0x1FC`（`MemCompression` 相对 `m` 偏移）、`0x40000000`（标志位掩码）直接写进跳板机器码常量，并用 `r_ts + 5` 固定首指令长度回填（约第 1466 行）。
-
-**结论**：上述定位方式是 **“RSDS 锁定特定构建 + 裸字节特征匹配”**，不是 `build-independent`。注释宜改为如实描述（例如 `RSDS-pinned baseline site location (byte signatures + Zydis length checks)`），若未来要做到跨构建支持，可复用本目录 `offset_finder` 验证过的“语义模板 + 操作数直读 + PDB 双边核验”方法替换裸字节特征与写死偏移。**本次任务仅记录该待改项，未修改 `src/zstdmem.c` 任何内容。**
+逐项变化说明：
+- **`10.0.26100.10248`（基线）**：判 `支持` 保持不变；新增 `cave_ts = 0x6CFB8A`（与 PDB 边界佐证一致），
+  原有的 `r_vspf`（`0x4F6B88`，`mov rax,[rcx+0x41C8]`）、`r_ts`（`0x2BA760`，前 5 字节 `48 89 5C 24 10`）、
+  各偏移与跳板常量本来就满足驱动写死约束，故全部照旧通过。
+- **`10.0.26100.10068`**：工具仍判 `支持`（`cave_ts = 0x6CF58A` 新通过），因为它的代码布局只是基线的轻微
+  位移，`r_vspf` 仍是写 `RAX` 的 7 字节 `MOV`、`r_ts` 前 5 字节仍是 `48 89 5C 24 10`、`PspSystemPartition` 仍是
+  `0xFC7EE0`、`s_*` 与 `p_*`/`pre_*` 特征仍一致。**但它的 `driver_rsds_whitelist_match` 为 `false`**
+  （RSDS GUID `d9499da3-4cf9-30a1-ae6c-5b9b7d5bb9fb` age 1 不在驱动 `g_rsds_want` 白名单里），
+  所以**驱动在 `.10068` 上依然会拒绝加载**——这就是“工具判支持不等于驱动已支持”的直接实例。该工具结果
+  未加入驱动。
+- **`10.0.26100.1742`**：整体仍判 `不支持`，但非辅助通过项从旧版 **9/26 变为 7/27**（分子分母都变）：
+  - 新增必检项 `cave_ts` **找不到**：`.1742` 的 `.text` 在 `0x6C44B1` 结束，全部 3 段 `>=96B` `0xCC` 空位
+    （`0x687E95`、`0x688297`、`0x688B8A`）都在 `0x6CF2F7` 之前，驱动写死的 `find_cave_from(0x6CF2F7, 96)`
+    也会返回 `NULL`（驱动会报 `ABORT_CAVE`）；
+  - 原 `r_chk` 从 `一致` 变为 `驱动硬约束或节驻留不符`：Zydis 与 PDB 虽在 `0x5C6A38` 找到了同形结构，
+    但驱动写死的 `s_cmp` 字节特征在该版本**找不到首命中**（`zp_sig(s_cmp)=0`），驱动的 `r_chk` 实际为 0；
+  - 原 `PspSystemPartition` 从 `一致` 变为 `驱动硬约束或节驻留不符`：该版本真实的 `PspSystemPartition` 在
+    `0xFC4E98`（Zydis 与 PDB 一致），但驱动写死读 `0xFC7EE0`（相差 `0x2012` 字节），强行加载会读错内存；
+  - 其余原有失败项（6 `site`、6 `fn`、`r_ts`、`WorkingSetType_offset`/`mask`、`MemCompression_offset_rel_m`、`m_base` 等）
+    与之前一致仍为 `找不到`；另外派生自洽项 `m_base + rel_m == rel_eprocess` 因 `m_base` 找不到未通过。

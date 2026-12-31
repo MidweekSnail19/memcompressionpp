@@ -61,31 +61,53 @@ static void json_str(FILE *f, const char *s) {
 
 /* ---------------- Profile export / import (line-based, tab-separated) ---------------- */
 
+/* Expected non-empty lines:
+ *   1 header: OF_PROFILE_V2
+ *   1 cap:    cap\t<hex>\t1\t1
+ *  54 site:   6 * (1 dstcap + 8 slot) = 54
+ *   1 footer: end\tOF_PROFILE_V2\t55
+ *   total = 57 non-empty lines, with 55 payload rows recorded in the footer count field.
+ */
+#define OF_PROFILE_EXPECT_PAYLOAD_ROWS 55
+#define OF_PROFILE_EXPECT_NONEMPTY_LINES 57
+
 static int write_profile(const char *path, const OF_RESULTS *res) {
     FILE *f = fopen(path, "wb");
     if (!f) return 0;
-    fprintf(f, "OF_PROFILE_V1\n");
+    fprintf(f, "OF_PROFILE_V2\n");
     fprintf(f, "cap\t%llX\t%d\t%d\n", (unsigned long long)res->compress_cap_const,
             res->cap_const_found, res->cap_const_unique);
+    int rows = 1;
     for (int i = 0; i < 6; ++i) {
         const OF_SITE_PREP *p = &res->prep[i];
         fprintf(f, "s\t%d\tdstcap\t%d\t%d\n", i, p->dstcap_from_r9d, p->dstcap_slot_idx);
+        rows++;
         for (int s = 0; s < 8; ++s) {
             fprintf(f, "s\t%d\tslot\t%d\t%s\n", i, s, p->slots[s].canonical);
+            rows++;
         }
     }
+    fprintf(f, "end\tOF_PROFILE_V2\t%d\n", rows);
+    int bad = ferror(f);
     fclose(f);
-    return 1;
+    return bad ? 0 : 1;
 }
 
 typedef struct {
     int header_ok;
+    int footer_ok;
     uint64_t cap;
     int cap_found, cap_unique;
-    int has_cap;
+    int cap_rows;
     int dstcap_flag[6], dstcap_slot[6], has_dstcap[6];
+    int dstcap_rows[6];
     char canon[6][8][1200];
     int has_slot[6][8];
+    int slot_rows[6][8];
+    int unexpected_rows;
+    int malformed_known_rows;
+    int total_nonempty;
+    int strict_int_error;
 } BASE_PROFILE;
 
 static char *trim_eol(char *s) {
@@ -94,19 +116,54 @@ static char *trim_eol(char *s) {
     return s;
 }
 
-static int load_profile(const char *path, BASE_PROFILE *bp) {
+static int parse_strict_dec(const char *s, int minv, int maxv, int *ok) {
+    if (!s || !*s) { *ok = 0; return 0; }
+    const char *p = s;
+    if (*p == '-') p++;
+    if (!*p) { *ok = 0; return 0; }
+    for (const char *q = p; *q; ++q) if (*q < '0' || *q > '9') { *ok = 0; return 0; }
+    long v = strtol(s, NULL, 10);
+    if (v < minv || v > maxv) { *ok = 0; return 0; }
+    *ok = 1;
+    return (int)v;
+}
+
+static int load_profile(const char *path, BASE_PROFILE *bp, char *err, size_t errcap) {
     memset(bp, 0, sizeof(*bp));
+    if (err && errcap) err[0] = 0;
     FILE *f = fopen(path, "rb");
-    if (!f) return 0;
+    if (!f) {
+        if (err && errcap) snprintf(err, errcap, "文件不存在或无法打开（读取失败）");
+        return 0;
+    }
     char line[4096];
-    if (!fgets(line, sizeof(line), f)) { fclose(f); return 0; }
+    if (!fgets(line, sizeof(line), f)) { fclose(f); if (err && errcap) snprintf(err, errcap, "文件为空"); return 0; }
     trim_eol(line);
-    if (strcmp(line, "OF_PROFILE_V1") != 0) { fclose(f); return 0; }
+    if (strcmp(line, "OF_PROFILE_V2") != 0) {
+        fclose(f);
+        if (err && errcap) snprintf(err, errcap, "文件头不是 OF_PROFILE_V2（版本不符或损坏）");
+        return 0;
+    }
     bp->header_ok = 1;
+    bp->total_nonempty = 1;
+
+    char last_line[4096];
+    snprintf(last_line, sizeof(last_line), "OF_PROFILE_V2");
+    int first_line = 1;
 
     while (fgets(line, sizeof(line), f)) {
+        size_t slen = strlen(line);
+        if (slen == 0 || (line[slen - 1] != '\n' && slen == sizeof(line) - 1)) {
+            fclose(f);
+            if (err && errcap) snprintf(err, errcap, "存在超长行或内嵌 NUL/二进制损坏字节（读取异常）");
+            return 0;
+        }
         trim_eol(line);
         if (!line[0]) continue;
+        bp->total_nonempty++;
+        snprintf(last_line, sizeof(last_line), "%s", line);
+        (void)first_line;
+
         char *fields[8];
         int nf = 0;
         char *p = line;
@@ -116,26 +173,117 @@ static int load_profile(const char *path, BASE_PROFILE *bp) {
             p++;
         }
         if (nf >= 4 && strcmp(fields[0], "cap") == 0) {
+            if (nf != 4) { bp->malformed_known_rows++; continue; }
+            /* strict hex digits check */
+            const char *hx = fields[1];
+            int hx_ok = (*hx != 0);
+            for (const char *q = hx; *q; ++q) if (!((*q >= '0' && *q <= '9') || (*q >= 'A' && *q <= 'F'))) hx_ok = 0;
+            if (!hx_ok || strcmp(fields[2], "1") != 0 || strcmp(fields[3], "1") != 0) { bp->malformed_known_rows++; continue; }
             bp->cap = strtoull(fields[1], NULL, 16);
-            bp->cap_found = atoi(fields[2]);
-            bp->cap_unique = atoi(fields[3]);
-            bp->has_cap = 1;
+            bp->cap_found = 1;
+            bp->cap_unique = 1;
+            bp->cap_rows++;
         } else if (nf >= 5 && strcmp(fields[0], "s") == 0) {
-            int si = atoi(fields[1]);
-            if (si < 0 || si > 5) continue;
+            int oki = 0;
+            int si = parse_strict_dec(fields[1], 0, 5, &oki);
+            if (!oki) { bp->malformed_known_rows++; continue; }
             if (strcmp(fields[2], "dstcap") == 0) {
-                bp->dstcap_flag[si] = atoi(fields[3]);
-                bp->dstcap_slot[si] = atoi(fields[4]);
+                if (nf != 5) { bp->malformed_known_rows++; continue; }
+                int okf = 0, oks = 0;
+                int fl = parse_strict_dec(fields[3], 0, 1, &okf);
+                int sl = parse_strict_dec(fields[4], -1, 7, &oks);
+                if (!okf || !oks) { bp->malformed_known_rows++; continue; }
+                bp->dstcap_flag[si] = fl;
+                bp->dstcap_slot[si] = sl;
                 bp->has_dstcap[si] = 1;
-            } else if (strcmp(fields[2], "slot") == 0 && nf >= 5) {
-                int sl = atoi(fields[3]);
-                if (sl < 0 || sl > 7) continue;
-                snprintf(bp->canon[si][sl], sizeof(bp->canon[si][sl]), "%s", fields[4]);
+                bp->dstcap_rows[si]++;
+            } else if (strcmp(fields[2], "slot") == 0) {
+                if (nf != 5) { bp->malformed_known_rows++; continue; }
+                int oksl = 0;
+                int sl = parse_strict_dec(fields[3], 0, 7, &oksl);
+                if (!oksl) { bp->malformed_known_rows++; continue; }
+                const char *c = fields[4];
+                if (strlen(c) < 8 || !strstr(c, ";entry=") || !strstr(c, ";callstop=") ||
+                    strncmp(c, "NO_SITE", 7) == 0 || strncmp(c, "NO_CFG", 6) == 0 || strncmp(c, "NO_FUNC", 7) == 0) {
+                    bp->malformed_known_rows++;
+                    continue;
+                }
+                snprintf(bp->canon[si][sl], sizeof(bp->canon[si][sl]), "%s", c);
                 bp->has_slot[si][sl] = 1;
+                bp->slot_rows[si][sl]++;
+            } else {
+                bp->unexpected_rows++;
             }
+        } else if (strcmp(fields[0], "end") == 0) {
+            /* footer is handled via last_line check; reject extra unknown end rows unless it is the exact footer */
+            if (nf != 3 || strcmp(fields[1], "OF_PROFILE_V2") != 0) bp->unexpected_rows++;
+            else {
+                /* Verify this is literally the final non-empty row by peeking after whitespace */
+                char peek[64];
+                int only_ws = 1;
+                while (fgets(peek, sizeof(peek), f)) {
+                    for (const char *q = peek; *q; ++q) if (*q != ' ' && *q != '\t' && *q != '\r' && *q != '\n') only_ws = 0;
+                }
+                if (only_ws) {
+                    /* count this footer into total_nonempty: already counted above */
+                } else {
+                    bp->unexpected_rows++;
+                }
+            }
+        } else {
+            bp->unexpected_rows++;
         }
     }
     fclose(f);
+
+    if (bp->total_nonempty == 0 || strcmp(last_line, "end\tOF_PROFILE_V2\t55") != 0) {
+        bp->footer_ok = 0;
+    } else {
+        bp->footer_ok = 1;
+    }
+    return 1;
+}
+
+static int validate_profile_completeness(const BASE_PROFILE *bp, char *why, size_t whycap) {
+    why[0] = 0;
+    if (!bp->header_ok) { snprintf(why, whycap, "缺少有效文件头 OF_PROFILE_V2"); return 0; }
+    if (!bp->footer_ok) { snprintf(why, whycap, "缺少正确结尾标记 end\tOF_PROFILE_V2\t55（文件被截断、拼接或不完整）"); return 0; }
+    if (bp->total_nonempty != OF_PROFILE_EXPECT_NONEMPTY_LINES) {
+        snprintf(why, whycap, "非空行数=%d，期望恰好 %d 行（内容不完整或含多余记录）", bp->total_nonempty, OF_PROFILE_EXPECT_NONEMPTY_LINES);
+        return 0;
+    }
+    if (bp->cap_rows != 1 || !bp->cap_found || !bp->cap_unique || bp->cap == 0) {
+        snprintf(why, whycap, "cap 记录异常（cap_rows=%d, cap=0x%llX，要求恰好 1 条且 found=1 unique=1 非零）",
+                 bp->cap_rows, (unsigned long long)bp->cap);
+        return 0;
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (bp->dstcap_rows[i] != 1 || !bp->has_dstcap[i]) {
+            snprintf(why, whycap, "调用点 %d 的 dstcap 记录数=%d（要求恰好 1 条）", i, bp->dstcap_rows[i]);
+            return 0;
+        }
+        int cs = (i == 0 || i == 1 || i == 4 || i == 5);
+        if (cs && (bp->dstcap_flag[i] != 1 || bp->dstcap_slot[i] < 4 || bp->dstcap_slot[i] > 7)) {
+            snprintf(why, whycap, "压缩调用点 %d 的 dstcap 记录不自洽（flag=%d slot=%d，要求 flag=1 且槽位在 4..7）",
+                     i, bp->dstcap_flag[i], bp->dstcap_slot[i]);
+            return 0;
+        }
+        if (!cs && (bp->dstcap_flag[i] != 0 || bp->dstcap_slot[i] != -1)) {
+            snprintf(why, whycap, "解压调用点 %d 的 dstcap 记录不自洽（flag=%d slot=%d，要求 flag=0 且 slot=-1）",
+                     i, bp->dstcap_flag[i], bp->dstcap_slot[i]);
+            return 0;
+        }
+        for (int s = 0; s < 8; ++s) {
+            if (bp->slot_rows[i][s] != 1 || !bp->has_slot[i][s]) {
+                snprintf(why, whycap, "调用点 %d 槽位 %d 的记录数=%d（要求恰好 1 条，缺失或重复）", i, s, bp->slot_rows[i][s]);
+                return 0;
+            }
+        }
+    }
+    if (bp->unexpected_rows != 0 || bp->malformed_known_rows != 0) {
+        snprintf(why, whycap, "含非法或无法识别的记录（unexpected=%d, malformed=%d）", bp->unexpected_rows, bp->malformed_known_rows);
+        return 0;
+    }
     return 1;
 }
 
@@ -155,11 +303,14 @@ static void append_reason(char *buf, size_t cap, const char *fmt, ...) {
     buf[cur + k] = 0;
 }
 
-static void compute_verdict(OF_RESULTS *res, const BASE_PROFILE *bp, int has_bp, int pdb_ok) {
-    /* Capacity constant consistency (used by param prep on compress sites and overall gate) */
+static void compute_verdict(OF_RESULTS *res, const BASE_PROFILE *bp, int bp_valid, int pdb_ok, const char *bp_err_reason) {
+    /* In baseline-generation mode (--profile-out without --baseline-profile) we never judge "支持". */
+    res->overall_supported = 0;
+    res->verdict_reasons[0] = 0;
+
     int cap_ok = (res->cap_const_found && res->cap_const_unique);
-    if (has_bp) {
-        cap_ok = cap_ok && bp->has_cap && bp->cap_found && bp->cap_unique &&
+    if (bp_valid) {
+        cap_ok = cap_ok && (bp->cap_rows == 1) && bp->cap_found && bp->cap_unique &&
                  (res->compress_cap_const == bp->cap);
     }
 
@@ -176,7 +327,7 @@ static void compute_verdict(OF_RESULTS *res, const BASE_PROFILE *bp, int has_bp,
             if (strncmp(p->slots[s].canonical, "NO_", 3) == 0 || !p->slots[s].canonical[0]) slot_ok = 0;
         }
 
-        if (has_bp) {
+        if (bp_valid) {
             if (!bp->has_dstcap[i]) {
                 slot_ok = 0;
                 append_reason(p->param_diff, sizeof(p->param_diff), "基线 profile 缺少 dstcap 记录；");
@@ -197,19 +348,17 @@ static void compute_verdict(OF_RESULTS *res, const BASE_PROFILE *bp, int has_bp,
                 }
             }
         } else {
-            /* Pass-1 structural self-check before a baseline profile exists */
-            for (int s = 0; s < 8; ++s) {
-                if (strcmp(p->slots[s].canonical, "NO_SITE") == 0 || strcmp(p->slots[s].canonical, "NO_CFG") == 0 ||
-                    strcmp(p->slots[s].canonical, "NO_FUNC") == 0) slot_ok = 0;
-            }
+            /* No valid baseline profile: never report param_prep_consistent as an affirmative baseline match */
+            slot_ok = 0;
+            append_reason(p->param_diff, sizeof(p->param_diff), "未提供有效基线 profile，无法做基线参数指纹比对（按规则判不一致）；");
         }
 
         int compress_site = (i == 0 || i == 1 || i == 4 || i == 5);
         if (compress_site && !cap_ok) {
-            append_reason(p->param_diff, sizeof(p->param_diff), "容量常量 0xF90（当前值 0x%llX）不唯一或未与基线一致；",
+            append_reason(p->param_diff, sizeof(p->param_diff), "压缩容量常量（当前值 0x%llX）未唯一确定或未与基线一致；",
                           (unsigned long long)res->compress_cap_const);
         }
-        p->param_prep_consistent = (slot_ok && (!compress_site || cap_ok)) ? 1 : 0;
+        p->param_prep_consistent = (slot_ok && (!compress_site || cap_ok) && bp_valid) ? 1 : 0;
     }
 
     for (int i = 0; i < IDX_COUNT; ++i) {
@@ -220,80 +369,75 @@ static void compute_verdict(OF_RESULTS *res, const BASE_PROFILE *bp, int has_bp,
 
         if (!it->found) {
             snprintf(it->status, sizeof(it->status), "找不到");
-            it->consistent = 0;
         } else if (!it->unique) {
             snprintf(it->status, sizeof(it->status), "不唯一");
-            it->consistent = 0;
         } else if (!it->section_ok) {
-            snprintf(it->status, sizeof(it->status), "节驻留或结构校验不符");
-            it->consistent = 0;
+            snprintf(it->status, sizeof(it->status), "驱动硬约束或节驻留不符");
         } else if (it->single_source_only) {
-            /* Explicit private-structure exception required by task point 3 */
             it->consistent = 1;
             snprintf(it->status, sizeof(it->status), "仅单一来源");
         } else if (!it->pdb_found) {
             snprintf(it->status, sizeof(it->status), "PDB侧未找到");
-            it->consistent = 0;
         } else if (!it->pdb_unique) {
             snprintf(it->status, sizeof(it->status), "PDB侧不唯一");
-            it->consistent = 0;
         } else if (it->value != it->pdb_value) {
             snprintf(it->status, sizeof(it->status), "不一致");
-            it->consistent = 0;
         } else {
             it->consistent = 1;
             snprintf(it->status, sizeof(it->status), "一致");
         }
 
         it->ok = it->found && it->unique && it->section_ok && it->consistent;
-        if (i >= IDX_SITE_0 && i <= IDX_SITE_5) {
-            int si = i - IDX_SITE_0;
-            if (!res->prep[si].param_prep_consistent) it->ok = 0;
-        }
-        if (it->auxiliary) it->ok = it->found && it->unique && it->consistent;
+        if (i >= IDX_SITE_0 && i <= IDX_SITE_5 && !res->prep[i - IDX_SITE_0].param_prep_consistent) it->ok = 0;
+        if (it->auxiliary) it->ok = it->found && it->unique && it->consistent && it->section_ok;
     }
 
-    res->verdict_reasons[0] = 0;
-    int all_ok = pdb_ok ? 1 : 0;
+    int all_ok = (pdb_ok && bp_valid && res->drv_checks_ok) ? 1 : 0;
     if (!pdb_ok) {
         append_reason(res->verdict_reasons, sizeof(res->verdict_reasons), "- PDB 未成功加载或与 PE RSDS 身份核验不一致\n");
+    }
+    if (!bp_valid) {
+        append_reason(res->verdict_reasons, sizeof(res->verdict_reasons), "- 未提供有效完整的 --baseline-profile 基线（%s），按规则一律判『不支持』，不猜测\n",
+                      (bp_err_reason && bp_err_reason[0]) ? bp_err_reason : "未指定 --baseline-profile 参数");
     }
     for (int i = 0; i < IDX_COUNT; ++i) {
         OF_ITEM *it = &res->items[i];
         if (it->auxiliary) continue;
         int item_pass = it->ok;
-        if (i >= IDX_SITE_0 && i <= IDX_SITE_5) {
-            int si = i - IDX_SITE_0;
-            if (!res->prep[si].param_prep_consistent) item_pass = 0;
-        }
+        if (i >= IDX_SITE_0 && i <= IDX_SITE_5 && !res->prep[i - IDX_SITE_0].param_prep_consistent) item_pass = 0;
         if (!item_pass) {
             all_ok = 0;
             append_reason(res->verdict_reasons, sizeof(res->verdict_reasons),
-                          "- %s: status=%s found=%d unique=%d section_ok=%d zydis=0x%llX pdb_found=%d pdb_unique=%d pdb=0x%llX%s\n",
+                          "- %s: status=%s found=%d unique=%d section_ok=%d zydis=0x%llX pdb_found=%d pdb_unique=%d pdb=0x%llX\n",
                           it->key, it->status, it->found, it->unique, it->section_ok,
-                          (unsigned long long)it->value, it->pdb_found, it->pdb_unique, (unsigned long long)it->pdb_value,
-                          (i >= IDX_SITE_0 && i <= IDX_SITE_5 && !res->prep[i - IDX_SITE_0].param_prep_consistent)
-                              ? " 且参数准备/容量与基线不一致" : "");
+                          (unsigned long long)it->value, it->pdb_found, it->pdb_unique, (unsigned long long)it->pdb_value);
+        }
+    }
+    if (!res->drv_checks_ok) {
+        all_ok = 0;
+        int shown = 0;
+        for (int d = 0; d < res->n_drv; ++d) {
+            if (!res->drv[d].passed && shown < 16) {
+                shown++;
+                append_reason(res->verdict_reasons, sizeof(res->verdict_reasons),
+                              "- 驱动硬约束核对失败 [%s] (%s): %s\n", res->drv[d].key, res->drv[d].src_ref, res->drv[d].detail);
+            }
         }
     }
     if (!cap_ok) {
         all_ok = 0;
         append_reason(res->verdict_reasons, sizeof(res->verdict_reasons),
-                      "- 0xF90 压缩容量常量未唯一确定或未与基线一致 (value=0x%llX found=%d unique=%d)\n",
+                      "- 压缩容量常量未唯一确定或未与基线一致 (value=0x%llX found=%d unique=%d)\n",
                       (unsigned long long)res->compress_cap_const, res->cap_const_found, res->cap_const_unique);
     }
-    for (int si = 0; si < 6; ++si) {
-        if (!res->prep[si].param_prep_consistent) {
-            append_reason(res->verdict_reasons, sizeof(res->verdict_reasons),
-                          "- 调用点[%d] %s 参数准备方式与基线不一致：%s\n",
-                          si, res->items[IDX_SITE_0 + si].key, res->prep[si].param_diff);
-        }
-    }
-    res->overall_supported = all_ok ? 1 : 0;
+    res->overall_supported = (all_ok && bp_valid) ? 1 : 0;
 }
 
 static int write_json(const char *path, const OF_RESULTS *res, const char *label, const char *pe_path,
-                      const OF_PDB_STATUS *pst, const char *pdb_err) {
+                      const OF_PDB_STATUS *pst, const char *pdb_err,
+                      const char *verdict_text, const char *eval_mode,
+                      int baseline_provided, int baseline_valid, const char *baseline_err,
+                      int profile_out_written) {
     FILE *f = fopen(path, "wb");
     if (!f) return 0;
 
@@ -302,9 +446,15 @@ static int write_json(const char *path, const OF_RESULTS *res, const char *label
     fputs(",\n  \"pe_basename\": ", f);
     json_str(f, base_name_of(pe_path));
     fputs(",\n  \"verdict\": ", f);
-    json_str(f, res->overall_supported ? "支持" : "不支持");
-    fprintf(f, ",\n  \"supported\": %s,\n", res->overall_supported ? "true" : "false");
-    fputs("  \"verdict_reasons\": ", f);
+    json_str(f, verdict_text);
+    fprintf(f, ",\n  \"supported\": %s,\n", (res->overall_supported && strcmp(verdict_text, "支持") == 0) ? "true" : "false");
+    fputs("  \"evaluation_mode\": ", f);
+    json_str(f, eval_mode);
+    fprintf(f, ",\n  \"baseline_profile\": {\n    \"provided\": %s,\n    \"valid\": %s,\n    \"error\": ",
+            jbool(baseline_provided), jbool(baseline_valid));
+    json_str(f, baseline_err ? baseline_err : "");
+    fprintf(f, "\n  },\n  \"profile_out_written\": %s,\n  \"driver_rsds_whitelist_match\": %s,\n  \"verdict_reasons\": ",
+            jbool(profile_out_written), jbool(g_rsds_present && strcmp(g_rsds_20_hex, "7028A7213DB4BDE2731DCBDAA3A5643F01000000") == 0));
     json_str(f, res->verdict_reasons);
 
     fprintf(f, ",\n  \"pe\": {\n    \"timestamp\": %u,\n    \"timestamp_hex\": \"0x%X\",\n    \"size_of_image\": %llu,\n"
@@ -331,7 +481,7 @@ static int write_json(const char *path, const OF_RESULTS *res, const char *label
     json_str(f, res->cap_const_trace);
     fputs("\n  },\n", f);
 
-    fputs("  \"verdict_rules\": \"非附加项需同时满足：Zydis 主来源 found && unique && section_ok；非私有项还需 PDB 独立来源 pdb_found && pdb_unique && value==pdb_value，status 标『一致』；私有结构字段（SmPartition_offset、SmPartition_store_size_off）因公开 PDB 无对应私有类型字段，按任务第 3 点规则标『仅单一来源』并要求 Zydis 主来源唯一；任何非私有项找不到/不唯一/两边不一致均判整体『不支持』，不猜测。6 个调用点的 param_prep_consistent（8 个参数槽到达定义指纹与基线 profile 精确比对 + 压缩点 0xF90 容量常量一致）任一不通过则对应 site 项 ok=0 且整体判『不支持』。auxiliary=true 的 2 个交叉印证附加项只报告不参与整体门槛。\",\n", f);
+    fputs("  \"verdict_rules\": \"判定模式：未传 --baseline-profile 但传了 --profile-out 时为『baseline_generation』（verdict 恒为『仅生成基线，未判定』、supported=false）；其它模式下必须提供并通过 OF_PROFILE_V2 完整性校验的 --baseline-profile，否则一律判『不支持』。严格支持条件：全部非辅助必检项（含新增 cave_ts）Zydis found && unique && section_ok（含驱动所有写死字节/寄存器/立即数/偏移/节驻留硬核对），非私有项还须 PDB 独立复核 pdb_found && pdb_unique && value==pdb_value（私有项标『仅单一来源』）；driver_hard_checks 全过；6 个调用点参数准备指纹与基线 profile 精确一致且压缩容量常量与基线一致；PDB 身份核验通过。auxiliary=true 的 2 个附加项只报告不进门槛。注意：driver_rsds_whitelist_match=false 表示驱动自身 RSDS 白名单在该内核上会拒绝加载（工具判支持不等于驱动已支持）。\",\n", f);
 
     fputs("  \"items\": [\n", f);
     for (int i = 0; i < IDX_COUNT; ++i) {
@@ -379,6 +529,18 @@ static int write_json(const char *path, const OF_RESULTS *res, const char *label
         json_str(f, p->evidence);
         fprintf(f, "\n    }%s\n", (i < 5) ? "," : "");
     }
+    fputs("  ],\n", f);
+    fprintf(f, "  \"driver_hard_checks_ok\": %s,\n", jbool(res->drv_checks_ok));
+    fputs("  \"driver_hard_checks\": [\n", f);
+    for (int d = 0; d < res->n_drv; ++d) {
+        const OF_DRV_CHECK *dc = &res->drv[d];
+        fprintf(f, "    {\"key\": \"%s\", \"src_ref\": \"%s\", \"passed\": %s, \"item_index\": %d, "
+                   "\"expected\": \"0x%llX\", \"actual\": \"0x%llX\", \"detail\": ",
+                dc->key, dc->src_ref, jbool(dc->passed), dc->item_index,
+                (unsigned long long)dc->expected, (unsigned long long)dc->actual);
+        json_str(f, dc->detail);
+        fprintf(f, "}%s\n", (d + 1 < res->n_drv) ? "," : "");
+    }
     fputs("  ]\n}\n", f);
 
     int err = ferror(f);
@@ -396,7 +558,9 @@ int main(int argc, char **argv) {
         const char *a = argv[i];
         if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
             printf("Usage: offset_finder --pe <ntoskrnl.exe> --pdb-dir <local_pdb_dir> --json-out <result.json> "
-                   "[--label <ver>] [--profile-out <out.profile>] [--baseline-profile <base.profile>]\n");
+                   "[--label <ver>] [--profile-out <out.profile>] [--baseline-profile <base.profile>]\n"
+                   "  不传 --baseline-profile 且传 --profile-out 时：仅生成基线 profile，verdict 标为『仅生成基线，未判定』（supported=false）。\n"
+                   "  传 --baseline-profile 时：对基线 OF_PROFILE_V2 做严格完整性校验并逐项比对，未提供/读取失败/内容不完整一律判『不支持』。\n");
             return 0;
         }
         if (i + 1 >= argc) { fprintf(stderr, "缺少参数值: %s\n", a); return 2; }
@@ -437,22 +601,68 @@ int main(int argc, char **argv) {
         }
     }
 
+    int baseline_provided = (baseline_profile != NULL);
+    int bp_valid = 0;
     int has_bp = 0;
     BASE_PROFILE bp;
     memset(&bp, 0, sizeof(bp));
+    char bp_err[512];
+    bp_err[0] = 0;
+
     if (baseline_profile) {
-        has_bp = load_profile(baseline_profile, &bp) && bp.header_ok;
-        if (!has_bp) fprintf(stderr, "警告：无法读取基线 profile %s，按无基线结构自检处理\n", base_name_of(baseline_profile));
+        if (!load_profile(baseline_profile, &bp, bp_err, sizeof(bp_err))) {
+            bp_valid = 0;
+        } else {
+            char why[512];
+            why[0] = 0;
+            if (!validate_profile_completeness(&bp, why, sizeof(why))) {
+                bp_valid = 0;
+                snprintf(bp_err, sizeof(bp_err), "基线 profile 内容不完整或损坏：%s", why);
+            } else {
+                bp_valid = 1;
+                has_bp = 1;
+            }
+        }
+        if (!bp_valid) {
+            fprintf(stderr, "基线 profile 无效，拒绝判支持: %s\n", bp_err);
+        }
+    } else {
+        snprintf(bp_err, sizeof(bp_err), "未提供 --baseline-profile 参数");
     }
 
-    compute_verdict(res, &bp, has_bp, pdb_ok);
+    /* Mode determination:
+     * - baseline_profile == NULL && profile_out != NULL => baseline_generation: "仅生成基线，未判定" (supported=false)
+     * - baseline_profile != NULL                        => evaluation (must be valid to get "支持")
+     * - baseline_profile == NULL && profile_out == NULL => evaluation without baseline -> "不支持"
+     */
+    int is_baseline_gen = (baseline_profile == NULL && profile_out != NULL);
+    compute_verdict(res, &bp, has_bp, pdb_ok, bp_err);
 
-    if (profile_out && !write_profile(profile_out, res)) {
-        fprintf(stderr, "写 profile 失败\n");
-        free(res);
-        return 2;
+    int profile_out_written = 0;
+    if (profile_out) {
+        profile_out_written = write_profile(profile_out, res) ? 1 : 0;
+        if (!profile_out_written) {
+            fprintf(stderr, "写 profile 失败\n");
+            free(res);
+            return 2;
+        }
     }
-    if (!write_json(json_out, res, label, pe_path, &pst, pdb_err)) {
+
+    char verdict_text[64];
+    const char *eval_mode = is_baseline_gen ? "baseline_generation" : "evaluation";
+    if (is_baseline_gen) {
+        snprintf(verdict_text, sizeof(verdict_text), "仅生成基线，未判定");
+        res->overall_supported = 0;
+    } else if (res->overall_supported && bp_valid) {
+        snprintf(verdict_text, sizeof(verdict_text), "支持");
+        res->overall_supported = 1;
+    } else {
+        snprintf(verdict_text, sizeof(verdict_text), "不支持");
+        res->overall_supported = 0;
+    }
+
+    if (!write_json(json_out, res, label, pe_path, &pst, pdb_err, verdict_text, eval_mode,
+                    baseline_provided, bp_valid, bp_err, profile_out_written)) {
         fprintf(stderr, "写 JSON 失败\n");
         free(res);
         return 2;
@@ -466,9 +676,9 @@ int main(int argc, char **argv) {
         }
     }
     for (int i = 0; i < 6; ++i) if (res->prep[i].param_prep_consistent) prep_ok++;
-    printf("offset_finder [%s]: verdict=%s non_aux_ok=%d/%d param_prep_ok=%d/6 cap_const=0x%llX -> %s\n",
-           label, res->overall_supported ? "支持" : "不支持", non_aux_ok, non_aux_tot, prep_ok,
-           (unsigned long long)res->compress_cap_const, base_name_of(json_out));
+    printf("offset_finder [%s]: mode=%s verdict=%s non_aux_ok=%d/%d param_prep_ok=%d/6 cap_const=0x%llX drv_checks_ok=%d -> %s\n",
+           label, eval_mode, verdict_text, non_aux_ok, non_aux_tot, prep_ok,
+           (unsigned long long)res->compress_cap_const, res->drv_checks_ok, base_name_of(json_out));
 
     free(res);
     /* Analysis completed and JSON written: exit 0 even when verdict is "不支持" */

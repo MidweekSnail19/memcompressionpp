@@ -232,6 +232,53 @@ static int find_rf_by_begin(uint64_t begin, uint64_t *end_out) {
 
 /* ---------- PDB independent checks ---------- */
 
+
+static void check_cave_boundary_pdb(OF_ITEM *it, uint64_t cv, uint64_t other_cave, const char *cave_label, int require_no_cave_overlap, uint64_t other_end) {
+    uint64_t run_len = 0;
+    if (it->found && cv < g_imgsz) {
+        while (cv + run_len < g_imgsz && g_img[cv + run_len] == 0xCC) run_len++;
+    }
+    uint64_t prev_rva = 0, next_rva = 0;
+    static char prev_nb[256], next_nb[256];
+    prev_nb[0] = next_nb[0] = 0;
+    const char *prev_name = "-";
+    int syms_inside = 0;
+    if (cv && run_len) {
+        size_t prev_idx = 0; int has_prev = 0;
+        for (size_t i = 0; i < g_nsym; ++i) {
+            uint64_t sr = g_syms[i].rva;
+            if (sr < cv) { prev_idx = i; has_prev = 1; }
+            if (sr >= cv && sr < cv + run_len) syms_inside++;
+        }
+        if (has_prev) {
+            snprintf(prev_nb, sizeof(prev_nb), "%s", g_syms[prev_idx].name);
+            prev_name = prev_nb;
+            prev_rva = g_syms[prev_idx].rva;
+        }
+        for (size_t i = 0; i < g_nsym; ++i) {
+            if (g_syms[i].rva >= cv + run_len) {
+                next_rva = g_syms[i].rva;
+                snprintf(next_nb, sizeof(next_nb), "%s", g_syms[i].name);
+                break;
+            }
+        }
+    }
+    int rf_overlap = 0;
+    for (int i = 0; i < g_nrf; ++i) {
+        if (cv && run_len && g_rf[i].begin < cv + run_len && g_rf[i].end > cv) rf_overlap++;
+    }
+    int sec_ok = (cv && run_len) ? of_rva_in_sec(cv, ".text") : 0;
+    int overlap_cave = 0;
+    if (require_no_cave_overlap && other_cave) {
+        if (cv < other_end && other_cave < cv + run_len) overlap_cave = 1;
+    }
+    int ok_boundary = (it->found && cv != 0 && run_len >= 96 && syms_inside == 0 && rf_overlap == 0 && sec_ok && overlap_cave == 0);
+    set_pdb(it, ok_boundary, ok_boundary, ok_boundary ? cv : 0,
+            "PDB 无 code-cave 符号（代码洞不是 PDB 命名实体，本工具不谎称 PDB 直接算出洞地址）；采用 PDB 符号表 + 函数区间边界独立佐证（方法类型：PDB 符号表与 .pdata 边界证明区间为主代码外的未归属填充区）。目标：%s。PDB 符号总数=%zu，区间 [0x%llX, 0x%llX)（连续 0xCC 长度=%llu 字节，需 >=96）内含 PDB 公共符号地址数=%d（要求 0），与 .pdata RUNTIME_FUNCTION 重叠区间数=%d（要求 0），位于 .text 内=%d，与另一段 cave 重叠=%d（要求 0）。前向最近 PDB 符号：%s (RVA=0x%llX)，后向最近 PDB 符号：%s (RVA=0x%llX)。结合 RSDS GUID/Age 与 PE 严格一致，证明该洞确为同一已核验映像 .text 中不被任何函数体/公共符号占用的填充洞首址。",
+            cave_label, g_nsym, (unsigned long long)cv, (unsigned long long)(cv + run_len), (unsigned long long)run_len,
+            syms_inside, rf_overlap, sec_ok, overlap_cave, prev_name, (unsigned long long)prev_rva, next_nb, (unsigned long long)next_rva);
+}
+
 int of_run_pdb_checks(OF_RESULTS *res, const char *pe_path, const char *pdb_dir,
                       OF_PDB_STATUS *st, char *err, size_t errcap) {
     memset(st, 0, sizeof(*st));
@@ -506,7 +553,7 @@ int of_run_pdb_checks(OF_RESULTS *res, const char *pe_path, const char *pdb_dir,
             if (nc >= 1) { of_fmt(cand[0], b0, sizeof(b0)); of_fmt(of_next_ins(cand[0]), b1, sizeof(b1)); }
             else { snprintf(b0, sizeof(b0), "-"); snprintf(b1, sizeof(b1), "-"); }
             set_pdb(it, (nc > 0), (nc == 1), (nc >= 1) ? cand[0] : 0,
-                    "PDB 函数范围限定 + 独立 Zydis 区间匹配（方法类型：PDB 函数符号 MiStoreExtendVirtualPagefile + .pdata 函数边界 + 范围内独立指令结构匹配）：PDB 符号给出函数起始 0x%llX，对应 .pdata 区间 [0x%llX, 0x%llX)。只在该区间内独立匹配 10 步数据流形状（7B MOV + MOV + ADD + AND + CMP + CMOVBE + CMP + Jcc + CMP [rbase],imm + Jcc，位移与立即数全通配），区间候选数=%d。证据：@0x%llX %s 起。",
+                    "PDB 函数范围限定 + 独立 Zydis 区间匹配（方法类型：PDB 函数符号 MiStoreExtendVirtualPagefile + .pdata 函数边界 + 范围内独立指令结构匹配）：PDB 符号给出函数起始 0x%llX，对应 .pdata 区间 [0x%llX, 0x%llX)。只在该区间内独立匹配 10 步数据流形状（7B MOV rax,[rbase] 目标必须 RAX、机器码 48 8B ModRM.reg=0 + MOV + ADD + AND + CMP + CMOVBE + CMP + Jcc + CMP [rbase],imm + Jcc），区间候选数=%d。证据：@0x%llX %s 起。",
                     (unsigned long long)(s ? s->rva : 0), (unsigned long long)(rfi >= 0 ? g_rf[rfi].begin : 0),
                     (unsigned long long)(rfi >= 0 ? end : 0), nc,
                     (unsigned long long)((nc >= 1) ? cand[0] : 0), b0);
@@ -630,50 +677,11 @@ int of_run_pdb_checks(OF_RESULTS *res, const char *pe_path, const char *pdb_dir,
         set_pdb(&res->items[IDX_STORE_CAP_OFF], 0, 1, 0, msg_fmt, found_priv_types);
     }
 
-    /* --- 8) cave: PDB has no code-cave symbol; independent boundary confirmation --- */
-    {
-        OF_ITEM *it = &res->items[IDX_CAVE];
-        uint64_t cv = it->value;
-        uint64_t run_len = 0;
-        if (it->found && cv < g_imgsz) {
-            while (cv + run_len < g_imgsz && g_img[cv + run_len] == 0xCC) run_len++;
-        }
-        uint64_t prev_rva = 0, next_rva = 0;
-        const char *prev_name = "-";
-        static char prev_nb[256], next_nb[256];
-        prev_nb[0] = next_nb[0] = 0;
-        int syms_inside = 0;
-        if (cv && run_len) {
-            size_t prev_idx = 0; int has_prev = 0;
-            for (size_t i = 0; i < g_nsym; ++i) {
-                uint64_t sr = g_syms[i].rva;
-                if (sr < cv) { prev_idx = i; has_prev = 1; }
-                if (sr >= cv && sr < cv + run_len) syms_inside++;
-            }
-            if (has_prev) {
-                snprintf(prev_nb, sizeof(prev_nb), "%s", g_syms[prev_idx].name);
-                prev_name = prev_nb;
-                prev_rva = g_syms[prev_idx].rva;
-            }
-            for (size_t i = 0; i < g_nsym; ++i) {
-                if (g_syms[i].rva >= cv + run_len) {
-                    next_rva = g_syms[i].rva;
-                    snprintf(next_nb, sizeof(next_nb), "%s", g_syms[i].name);
-                    break;
-                }
-            }
-        }
-        int rf_overlap = 0;
-        for (int i = 0; i < g_nrf; ++i) {
-            if (cv && run_len && g_rf[i].begin < cv + run_len && g_rf[i].end > cv) rf_overlap++;
-        }
-        int sec_ok = (cv && run_len) ? of_rva_in_sec(cv, ".text") : 0;
-        int ok_boundary = (it->found && cv != 0 && run_len >= 96 && syms_inside == 0 && rf_overlap == 0 && sec_ok);
-        set_pdb(it, ok_boundary, ok_boundary, ok_boundary ? cv : 0,
-                "PDB 无 code-cave 符号（代码洞不是 PDB 命名实体，本工具不谎称 PDB 直接算出洞地址）；采用 PDB 符号表 + 函数边界独立边界佐证（方法类型：PDB 符号表与函数区间边界证明区间为主代码外的未归属填充区）：PDB 符号总数=%zu，[cave, cave+run_len)=[0x%llX, 0x%llX)（连续 0xCC 长度=%llu 字节）内包含的 PDB 公共符号地址数=%d，重叠的 .pdata RUNTIME_FUNCTION 区间数=%d，位于 .text 内=%d。前向最近 PDB 符号：%s (RVA=0x%llX)，后向最近 PDB 符号：%s (RVA=0x%llX)。结合 PDB 与 PE 的 RSDS GUID/Age 严格一致，证明该洞确为同一已核验映像 .text 中不被任何函数体/公共符号占用的确定填充洞首址（与驱动 find_cave(96) 规则同源）。",
-                g_nsym, (unsigned long long)cv, (unsigned long long)(cv + run_len), (unsigned long long)run_len,
-                syms_inside, rf_overlap, sec_ok, prev_name, (unsigned long long)prev_rva, next_nb, (unsigned long long)next_rva);
-    }
+    /* --- 8) cave & cave_ts: PDB has no code-cave symbol; independent boundary confirmation --- */
+    check_cave_boundary_pdb(&res->items[IDX_CAVE], res->items[IDX_CAVE].value, 0, "cave（第一段）", 0, 0);
+    check_cave_boundary_pdb(&res->items[IDX_CAVE_TS], res->items[IDX_CAVE_TS].value,
+                            res->items[IDX_CAVE].value, "cave_ts（第二段独立填充洞，按驱动 find_cave_from(0x6CF2F7,96) 规则）",
+                            1, (uint64_t)(res->items[IDX_CAVE].value + 96));
 
     if (g_symbuf) { free(g_symbuf); g_symbuf = NULL; }
     SymCleanup(g_hp);
