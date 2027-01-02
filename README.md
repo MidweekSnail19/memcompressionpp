@@ -126,11 +126,23 @@ zstd code would bugcheck, so the driver stays loaded until reboot.
 
 ## Requirements
 
-- x64 Windows 11, kernel `10.0.26100.10248` (RSDS-validated; other builds are refused)
-- **Test signing ON**, **Secure Boot OFF**
-- **PatchGuard disabled** (e.g. [EfiGuard](https://github.com/Mattiwatti/EfiGuard)) — the driver
-  patches `ntoskrnl .text`
-- Build the driver and sign it yourself: see [BUILD.md](BUILD.md)
+- **A disposable test VM with a snapshot.** Do not install this on a machine you rely on: it can BSOD
+  or lose data.
+- **x64 Windows 11 with kernel `10.0.26100.10248` exactly.** Other builds are refused. `winver` may show
+  a different number, so check the kernel file itself:
+  ```powershell
+  (Get-Item "$env:SystemRoot\System32\ntoskrnl.exe").VersionInfo.FileVersionRaw
+  ```
+  Pause Windows Update, or the next kernel update will stop the driver from working.
+- **Memory Compression enabled.** Check that `(Get-MMAgent).MemoryCompression` is `True` (admin PowerShell).
+- **Secure Boot OFF, test signing ON.**
+- **VBS and Memory Integrity (HVCI) OFF.** HVCI blocks writes to kernel code.
+- **PatchGuard disabled before the first reboot with the driver installed**, e.g. with
+  [EfiGuard](https://github.com/Mattiwatti/EfiGuard). Otherwise Windows can bugcheck with `0x109`.
+- **The driver built and signed by you.** No binaries are provided; see [BUILD.md](BUILD.md).
+
+These settings turn off important Windows security protections. Revert them, or delete the VM, when you
+are done testing.
 
 ## Install
 
